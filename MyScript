@@ -1,8 +1,7 @@
 -- ============================================================================
---  光影 V5  |  Roblox Delta（手機 / 電腦通用）
+--  光影 V5.1  |  Roblox Delta（手機 / 電腦通用）
 --  分頁：光影(基礎+進階RTX) / 天空 / 天氣 / 受傷 / 音樂 / 特效 / 效能
---  特色：更真實但不卡頓的光影、高清完整天空、手機防誤觸 UI
---  小字以「⚠」開頭 = 會吃效能；每個功能都有開關
+--  V5.1 修正：電腦 UI 誤觸、按鈕回調累積；新增右上角「−」關閉鈕
 -- ============================================================================
 local Lighting = game:GetService("Lighting")
 local UIS = game:GetService("UserInputService")
@@ -14,7 +13,6 @@ local LPlayer = Players.LocalPlayer
 local Terrain = workspace:WaitForChild("Terrain")
 local C3 = Color3.fromRGB
 
--- 重複執行時先清掉舊版
 local env = (getgenv and getgenv()) or _G
 if env.LV4_CLEANUP then pcall(env.LV4_CLEANUP) end
 if env.LV3_CLEANUP then pcall(env.LV3_CLEANUP) end
@@ -57,7 +55,6 @@ local fx = make("Folder", {Name = "LV5_FX"}, workspace)
 local bloodFolder = make("Folder", {Name = "LV5_Blood"}, workspace)
 local function isOurs(d) return d:IsDescendantOf(fx) or d:IsDescendantOf(bloodFolder) end
 
--- 射線參數
 local rp = RaycastParams.new()
 rp.FilterType = Enum.RaycastFilterType.Exclude
 pcall(function() rp.RespectCanCollide = true end)
@@ -132,7 +129,6 @@ end
 local FACES = {"SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp"}
 local sky, stash = nil, {}
 local function skyActive() return sky ~= nil and sky.Parent == Lighting end
--- 嚴格確保只有一個 Sky：先把所有非本腳本的 Sky 移出 Lighting
 local function ensureSky()
 	for _, c in ipairs(Lighting:GetChildren()) do
 		if c:IsA("Sky") and c ~= sky then
@@ -145,7 +141,6 @@ local function ensureSky()
 		for _, f in ipairs(FACES) do sky[f] = "" end
 	end
 	sky.Parent = Lighting
-	-- 確保六面都有值（避免某面空白導致只顯示一半）
 	for _, f in ipairs(FACES) do
 		local v = sky[f]
 		if v == nil then sky[f] = "" end
@@ -177,7 +172,7 @@ local function applyLook(p, exclusive)
 	refreshAll()
 end
 
--- ============================== 基礎光影風格（微調更真實，避免過曝）==============================
+-- ============================== 基礎光影風格 ==============================
 local styles = {
 	{"🎬 電影感", {
 		L = {ClockTime = 17.5, Brightness = 2, ExposureCompensation = 0.1},
@@ -648,13 +643,13 @@ end
 local hud = make("TextLabel", {Name = "HUD", Visible = false, Size = UDim2.fromOffset(90, 26), Position = UDim2.new(0.5, -45, 0, 4), BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.4, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 14, Text = "FPS"}, overlay)
 corner(hud, 6)
 
--- ============================== 受傷血液（優化版，減少零件數）==============================
+-- ============================== 受傷血液 ==============================
 local B = {on = false, scope = 1, mult = 1, speed = 1, maxSplat = 30, life = 12, colorIdx = 1, shape = 4, drip = true, pool = true, flash = true}
 local scopeNames = {"只有自己", "所有玩家", "所有角色（含NPC）"}
 local shapeNames = {"⚪ 圓形", "🫧 不規則團", "💥 放射噴濺", "🎲 隨機混合"}
 local bloodColors = {{"🩸 紅色", C3(150,5,5)}, {"🟢 綠色（外星）", C3(60,200,60)}, {"🔵 藍色", C3(40,90,220)}, {"🖤 黑油", C3(15,15,15)}, {"🌈 彩漆", nil}}
 local drops, splats = {}, {}
-local GRAV = Vector3.new(0, -workspace.Gravity * 0.5, 0)   -- 稍慢的重力讓血滴更明顯
+local GRAV = Vector3.new(0, -workspace.Gravity * 0.5, 0)
 
 local function pickColor()
 	local c = bloodColors[B.colorIdx][2]
@@ -671,7 +666,6 @@ local function disc(folder, cf, w, h, color, layer)
 		Material = Enum.Material.SmoothPlastic, Reflectance = 0.08, Color = color, Shape = Enum.PartType.Cylinder,
 		Size = Vector3.new(0.04, h, w), CFrame = cf * CFrame.new(layer * 0.004, 0, 0)}, folder)
 end
--- 精簡版：每個血斑零件數比 V4 少約 35%，視覺保留
 local function buildSplat(folder, base, size, color, shape)
 	if shape == 4 then shape = math.random(1, 3) end
 	if shape == 1 then
@@ -780,7 +774,6 @@ bind(RunService.Heartbeat, function(dt)
 	end
 end)
 
--- 血滴滿了時先清掉最老的（避免看不到噴血）
 local DROP_CAP = 240
 local function bloodBurst(char, dmg, died)
 	local root = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso") or char.PrimaryPart)
@@ -1141,38 +1134,34 @@ end)
 -- ============================== GUI ==============================
 local C = {bg = C3(22,22,28), row = C3(40,40,52), acc = C3(255,170,60), on = C3(60,180,100), off = C3(75,75,90)}
 
--- 防誤觸：只有真正點擊（移動 < 14px 且按壓 < 1.2s）才觸發
+-- ★ 修正 1：safeTap 改用 btn.InputEnded，避免 InputObject 復用造成回調累積
 local function safeTap(btn, cb)
 	local startPos, startTime = nil, 0
 	btn.InputBegan:Connect(function(i)
 		if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
 			startPos = i.Position
 			startTime = os.clock()
-			i.Changed:Connect(function()
-				if i.UserInputState == Enum.UserInputState.End and startPos then
-					local moved = (i.Position - startPos).Magnitude
-					local dt = os.clock() - startTime
-					startPos = nil
-					if moved < 14 and dt < 1.2 then
-						pcall(cb)
-					end
-				end
-			end)
+		end
+	end)
+	btn.InputEnded:Connect(function(i)
+		if not startPos then return end
+		if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+			local moved = (i.Position - startPos).Magnitude
+			local dt = os.clock() - startTime
+			startPos = nil
+			if moved < 14 and dt < 1.2 then
+				pcall(cb)
+			end
 		end
 	end)
 end
 
+-- ★ 修正 2：drag 改用 UIS.InputEnded，避免 i.Changed 累積
 local function drag(handle, target, onTap)
 	local dragging, moved, start, startPos = false, false, nil, nil
 	handle.InputBegan:Connect(function(i)
 		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
 			dragging, moved, start, startPos = true, false, i.Position, target.Position
-			i.Changed:Connect(function()
-				if i.UserInputState == Enum.UserInputState.End then
-					dragging = false
-					if not moved and onTap then onTap() end
-				end
-			end)
 		end
 	end)
 	bind(UIS.InputChanged, function(i)
@@ -1184,17 +1173,40 @@ local function drag(handle, target, onTap)
 			end
 		end
 	end)
+	bind(UIS.InputEnded, function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then
+			dragging = false
+			if not moved and onTap then onTap() end
+		end
+	end)
 end
 
 local cam0 = workspace.CurrentCamera
 local vp = cam0 and cam0.ViewportSize or Vector2.new(800, 600)
 local UI_W = math.clamp(vp.X * 0.9, 300, 400)
 local H = math.clamp(vp.Y - 80, 320, 560)
-local TITLE = "🌤 光影 V5（拖曳標題移動）"
+local TITLE = "🌤 光影 V5.1"
 local main = make("Frame", {Size = UDim2.fromOffset(UI_W, H), Position = UDim2.new(0.5, -UI_W/2, 0.5, -H/2), BackgroundColor3 = C.bg, Visible = false}, gui)
 corner(main, 12)
-local title = make("TextLabel", {Size = UDim2.new(1, 0, 0, 36), BackgroundTransparency = 1, Text = TITLE, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 15}, main)
+
+-- ★ 修正 3：加右上角「−」按鈕，主動關閉視窗；title 寬度縮短給按鈕讓位
+local title = make("TextLabel", {Size = UDim2.new(1, -44, 0, 36), BackgroundTransparency = 1, Text = TITLE, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 15}, main)
 drag(title, main)
+
+local closeBtn = make("TextButton", {
+	Size = UDim2.fromOffset(30, 30),
+	Position = UDim2.new(1, -36, 0, 3),
+	BackgroundColor3 = C3(180, 60, 60),
+	Text = "−",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.GothamBold,
+	TextSize = 22,
+	AutoButtonColor = false,
+	ZIndex = 5,
+}, main)
+corner(closeBtn, 6)
+safeTap(closeBtn, function() main.Visible = false end)
+
 toastFn = function(msg)
 	title.Text = msg
 	task.delay(2.5, function() if title.Parent then title.Text = TITLE end end)
@@ -1205,7 +1217,6 @@ make("UICorner", {CornerRadius = UDim.new(1, 0)}, fab)
 make("UIStroke", {Color = Color3.new(1, 1, 1), Thickness = 2, Transparency = 0.4}, fab)
 drag(fab, fab, function() main.Visible = not main.Visible end)
 
--- 分頁列（可左右滑動）
 local tabBar = make("ScrollingFrame", {Size = UDim2.new(1, -16, 0, 34), Position = UDim2.fromOffset(8, 38), BackgroundTransparency = 1, BorderSizePixel = 0,
 	ScrollBarThickness = 0, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.X, ScrollingDirection = Enum.ScrollingDirection.X}, main)
 make("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4)}, tabBar)
@@ -1253,7 +1264,6 @@ local function newSub(name, subs)
 	return list[1], list[2]
 end
 
--- 小元件（字號加大，適合手機）
 local function noteH(note) if not note then return 0 end return math.ceil((utf8.len(note) or #note) / 18) * 15 end
 local function noteColor(note) return note:sub(1, 3) == "⚠" and C3(255, 170, 90) or C3(175, 175, 190) end
 local function section(page, text)
@@ -1342,7 +1352,6 @@ local function slider(page, name, min, max, get, setf, dec, note)
 	refresh()
 end
 
--- 分頁：光影 / 天空 / 天氣 為主要功能（前三）
 local pBasic, pAdv = newSub("光影", {"基礎光影", "進階光影(RTX)"})
 local pSky = newPage("天空")
 local pWea = newPage("天氣")
@@ -1617,7 +1626,6 @@ do
 	btn(p, "♻️ 還原所有效能設定", FPS.undo)
 end
 
--- 底部：全部還原
 local rb = make("TextButton", {Size = UDim2.new(1, -16, 0, 36), Position = UDim2.new(0, 8, 1, -42), BackgroundColor3 = C3(170, 60, 60), Text = "♻️ 全部還原（光影/天氣/特效）", TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 15}, main)
 corner(rb)
 safeTap(rb, resetEverything)
@@ -1629,7 +1637,6 @@ updVig()
 updLB()
 LT.updateFL()
 
--- ============================== 清理（再次執行時自動呼叫）==============================
 env.LV4_CLEANUP = function()
 	alive = false
 	pcall(resetEverything)
