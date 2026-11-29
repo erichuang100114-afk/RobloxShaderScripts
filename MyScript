@@ -1602,7 +1602,8 @@ do
 		FOV.on = v
 	end)
 	slider(p, "視野角度", 40, 120, function() return FOV.v end, function(v) FOV.v = v end, 0)
-end-- ============================== 畫面與視角 ==============================
+end
+-- ============================== 畫面與視角 ==============================
 local VIEW = {
 	mode = "default",
 	conn = nil,
