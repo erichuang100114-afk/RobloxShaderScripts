@@ -1,0 +1,1643 @@
+-- ============================================================================
+--  光影 V5  |  Roblox Delta（手機 / 電腦通用）
+--  分頁：光影(基礎+進階RTX) / 天空 / 天氣 / 受傷 / 音樂 / 特效 / 效能
+--  特色：更真實但不卡頓的光影、高清完整天空、手機防誤觸 UI
+--  小字以「⚠」開頭 = 會吃效能；每個功能都有開關
+-- ============================================================================
+local Lighting = game:GetService("Lighting")
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local SoundService = game:GetService("SoundService")
+local LPlayer = Players.LocalPlayer
+local Terrain = workspace:WaitForChild("Terrain")
+local C3 = Color3.fromRGB
+
+-- 重複執行時先清掉舊版
+local env = (getgenv and getgenv()) or _G
+if env.LV4_CLEANUP then pcall(env.LV4_CLEANUP) end
+if env.LV3_CLEANUP then pcall(env.LV3_CLEANUP) end
+local alive = true
+local conns = {}
+local function bind(sig, fn) local c = sig:Connect(fn) conns[#conns + 1] = c return c end
+local toastFn
+local function toast(m) if toastFn then toastFn(m) end end
+
+local function make(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do pcall(function() o[k] = v end) end
+	if parent then o.Parent = parent end
+	return o
+end
+local function corner(o, r) make("UICorner", {CornerRadius = UDim.new(0, r or 8)}, o) end
+local function getH(o, p)
+	local ok, v = pcall(function() return o[p] end)
+	if ok then return v end
+	if gethiddenproperty then local ok2, v2 = pcall(gethiddenproperty, o, p) if ok2 then return v2 end end
+end
+local function setH(o, p, v)
+	if pcall(function() o[p] = v end) then return true end
+	if sethiddenproperty then return (pcall(sethiddenproperty, o, p, v)) end
+	return false
+end
+
+for _, c in ipairs(Lighting:GetChildren()) do
+	local pre = c.Name:sub(1, 4)
+	if pre == "LV2_" or pre == "LV3_" or pre == "LV4_" or pre == "LV5_" then c:Destroy() end
+end
+for _, n in ipairs({"LV3_FX", "LV3_Blood", "LV4_FX", "LV4_Blood", "LV5_FX", "LV5_Blood"}) do
+	local o = workspace:FindFirstChild(n) if o then o:Destroy() end
+end
+for _, n in ipairs({"LV3_Clouds", "LV4_Clouds", "LV5_Clouds"}) do
+	local o = Terrain:FindFirstChild(n) if o then o:Destroy() end
+end
+
+local fx = make("Folder", {Name = "LV5_FX"}, workspace)
+local bloodFolder = make("Folder", {Name = "LV5_Blood"}, workspace)
+local function isOurs(d) return d:IsDescendantOf(fx) or d:IsDescendantOf(bloodFolder) end
+
+-- 射線參數
+local rp = RaycastParams.new()
+rp.FilterType = Enum.RaycastFilterType.Exclude
+pcall(function() rp.RespectCanCollide = true end)
+rp.IgnoreWater = true
+local ignore = {fx, bloodFolder}
+rp.FilterDescendantsInstances = ignore
+local function addIgnore(inst)
+	if not inst then return end
+	for _, v in ipairs(ignore) do if v == inst then return end end
+	local clean = {}
+	for _, v in ipairs(ignore) do if v.Parent then clean[#clean + 1] = v end end
+	clean[#clean + 1] = inst
+	ignore = clean
+	rp.FilterDescendantsInstances = ignore
+end
+if LPlayer.Character then addIgnore(LPlayer.Character) end
+bind(LPlayer.CharacterAdded, addIgnore)
+
+-- ============================== GUI 根節點 ==============================
+local guiParent
+pcall(function() guiParent = gethui and gethui() end)
+if not guiParent then pcall(function() guiParent = game:GetService("CoreGui") end) end
+if not guiParent then guiParent = LPlayer:WaitForChild("PlayerGui") end
+for _, n in ipairs({"LV2_GUI", "LV3_GUI", "LV4_GUI", "LV4_Overlay", "LV5_GUI", "LV5_Overlay"}) do
+	local o = guiParent:FindFirstChild(n) if o then o:Destroy() end
+end
+local overlay = make("ScreenGui", {Name = "LV5_Overlay", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 50}, guiParent)
+local gui = make("ScreenGui", {Name = "LV5_GUI", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 999}, guiParent)
+
+-- ============================== 基本特效物件 ==============================
+local bloom = make("BloomEffect", {Name = "LV5_Bloom", Enabled = false, Intensity = 0.4, Size = 24, Threshold = 1.2}, Lighting)
+local cc    = make("ColorCorrectionEffect", {Name = "LV5_CC", Enabled = false}, Lighting)
+local rays  = make("SunRaysEffect", {Name = "LV5_Rays", Enabled = false}, Lighting)
+local dof   = make("DepthOfFieldEffect", {Name = "LV5_DOF", Enabled = false, FarIntensity = 0.3, FocusDistance = 40, InFocusRadius = 30, NearIntensity = 0}, Lighting)
+local blur  = make("BlurEffect", {Name = "LV5_Blur", Enabled = false, Size = 6}, Lighting)
+local E = {bloom = bloom, cc = cc, rays = rays, dof = dof, blur = blur}
+
+local LP = {"Brightness", "ClockTime", "ExposureCompensation", "Ambient", "OutdoorAmbient", "ColorShift_Top", "ColorShift_Bottom", "FogEnd", "FogStart", "FogColor", "GlobalShadows", "EnvironmentDiffuseScale", "EnvironmentSpecularScale", "ShadowSoftness"}
+local orig, want = {}, {}
+for _, p in ipairs(LP) do pcall(function() orig[p] = Lighting[p] end) end
+local function setL(k, v)
+	if pcall(function() Lighting[k] = v end) then want[k] = v end
+end
+
+local F = {lock = false, cycle = false, speed = 0.2, full = false, nofog = false, rainbow = false, realtime = false}
+local hue = 0
+local refreshers = {}
+local function refreshAll() for _, f in ipairs(refreshers) do pcall(f) end end
+
+-- ============================== 大氣 / 雲 / 天空 ==============================
+local atmo, ownAtmo, origAtmo
+local AP = {"Density", "Offset", "Color", "Decay", "Glare", "Haze"}
+local function getAtmo()
+	if atmo and atmo.Parent then return atmo end
+	atmo = Lighting:FindFirstChildOfClass("Atmosphere")
+	ownAtmo = false
+	if not atmo then atmo = make("Atmosphere", {Name = "LV5_Atmo", Density = 0}, Lighting) ownAtmo = true end
+	if not origAtmo then origAtmo = {} for _, p in ipairs(AP) do origAtmo[p] = atmo[p] end end
+	return atmo
+end
+
+local clouds, ownClouds, origClouds
+local function getClouds()
+	if clouds and clouds.Parent then return clouds end
+	clouds = Terrain:FindFirstChildOfClass("Clouds")
+	ownClouds = false
+	if not clouds then clouds = make("Clouds", {Name = "LV5_Clouds", Cover = 0, Density = 0.5}, Terrain) ownClouds = true end
+	if not origClouds then origClouds = {Cover = clouds.Cover, Density = clouds.Density, Color = clouds.Color, Enabled = clouds.Enabled} end
+	return clouds
+end
+
+local FACES = {"SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp"}
+local sky, stash = nil, {}
+local function skyActive() return sky ~= nil and sky.Parent == Lighting end
+-- 嚴格確保只有一個 Sky：先把所有非本腳本的 Sky 移出 Lighting
+local function ensureSky()
+	for _, c in ipairs(Lighting:GetChildren()) do
+		if c:IsA("Sky") and c ~= sky then
+			stash[#stash + 1] = c
+			c.Parent = nil
+		end
+	end
+	if not sky then
+		sky = make("Sky", {Name = "LV5_Sky", StarCount = 3000}, nil)
+		for _, f in ipairs(FACES) do sky[f] = "" end
+	end
+	sky.Parent = Lighting
+	-- 確保六面都有值（避免某面空白導致只顯示一半）
+	for _, f in ipairs(FACES) do
+		local v = sky[f]
+		if v == nil then sky[f] = "" end
+	end
+	getAtmo()
+	return sky
+end
+local function restoreSky()
+	if sky then sky.Parent = nil end
+	for _, s in ipairs(stash) do pcall(function() s.Parent = Lighting end) end
+	stash = {}
+end
+
+local function applyTo(obj, t) for k, v in pairs(t) do pcall(function() obj[k] = v end) end end
+local function applyLook(p, exclusive)
+	if p.L then for k, v in pairs(p.L) do setL(k, v) end end
+	if exclusive then cc.Brightness = 0 end
+	for name, obj in pairs(E) do
+		local t = p[name]
+		if t then
+			applyTo(obj, t)
+			if name == "rays" then obj.Enabled = (t.Intensity or 0) > 0 else obj.Enabled = true end
+		elseif exclusive then
+			obj.Enabled = false
+		end
+	end
+	if p.atmo then applyTo(getAtmo(), p.atmo) end
+	if p.clouds then local c = getClouds() applyTo(c, p.clouds) c.Enabled = true end
+	refreshAll()
+end
+
+-- ============================== 基礎光影風格（微調更真實，避免過曝）==============================
+local styles = {
+	{"🎬 電影感", {
+		L = {ClockTime = 17.5, Brightness = 2, ExposureCompensation = 0.1},
+		bloom = {Intensity = 0.45, Size = 26, Threshold = 1.15}, cc = {Contrast = 0.18, Saturation = 0.08, TintColor = C3(255,240,225)},
+		rays = {Intensity = 0.12, Spread = 0.8}, atmo = {Density = 0.3, Offset = 0.2, Color = C3(220,200,190), Decay = C3(120,100,90), Glare = 0.3, Haze = 1.5},
+		dof = {FarIntensity = 0.25, FocusDistance = 50, InFocusRadius = 40}}},
+	{"🌇 日落", {
+		L = {ClockTime = 18.2, Brightness = 2.5, ExposureCompensation = 0.1},
+		bloom = {Intensity = 0.5, Size = 32, Threshold = 1.05}, cc = {Contrast = 0.1, Saturation = 0.28, TintColor = C3(255,214,180)},
+		rays = {Intensity = 0.22, Spread = 0.95}, atmo = {Density = 0.32, Offset = 0.25, Color = C3(255,190,150), Decay = C3(180,90,60), Glare = 0.5, Haze = 2}}},
+	{"🌙 夜晚", {
+		L = {ClockTime = 0, Brightness = 1.5, ExposureCompensation = 0.25},
+		bloom = {Intensity = 0.7, Size = 36, Threshold = 0.9}, cc = {Contrast = 0.18, Saturation = -0.05, TintColor = C3(200,215,255)},
+		rays = {Intensity = 0, Spread = 1}, atmo = {Density = 0.38, Offset = 0, Color = C3(60,70,110), Decay = C3(20,25,50), Glare = 0, Haze = 1}}},
+	{"🌿 清新", {
+		L = {ClockTime = 12, Brightness = 3, ExposureCompensation = 0},
+		bloom = {Intensity = 0.28, Size = 20, Threshold = 1.25}, cc = {Contrast = 0.05, Saturation = 0.32, TintColor = C3(240,255,245)},
+		rays = {Intensity = 0.1, Spread = 0.6}, atmo = {Density = 0.2, Offset = 0.1, Color = C3(200,225,255), Decay = C3(150,180,200), Glare = 0, Haze = 0.5}}},
+	{"🌆 賽博霓虹", {
+		L = {ClockTime = 21, Brightness = 1.8, ExposureCompensation = 0.2, Ambient = C3(60,20,110), OutdoorAmbient = C3(70,30,120)},
+		bloom = {Intensity = 0.9, Size = 36, Threshold = 0.85}, cc = {Contrast = 0.28, Saturation = 0.45, TintColor = C3(230,200,255)},
+		rays = {Intensity = 0, Spread = 1}, atmo = {Density = 0.42, Offset = 0, Color = C3(120,60,200), Decay = C3(40,10,90), Glare = 0, Haze = 2.5}}},
+	{"🌸 夢幻粉", {
+		L = {ClockTime = 16, Brightness = 2.5, ExposureCompensation = 0.25},
+		bloom = {Intensity = 0.7, Size = 36, Threshold = 0.95}, cc = {Contrast = -0.05, Saturation = 0.2, TintColor = C3(255,225,240)},
+		rays = {Intensity = 0.15, Spread = 1}, atmo = {Density = 0.3, Offset = 0.1, Color = C3(255,210,230), Decay = C3(230,150,190), Glare = 0.2, Haze = 1.5},
+		blur = {Size = 3}}},
+	{"👻 恐怖陰森", {
+		L = {ClockTime = 2, Brightness = 0.8, ExposureCompensation = -0.3, Ambient = C3(10,15,10)},
+		bloom = {Intensity = 0.4, Size = 24, Threshold = 1.05}, cc = {Contrast = 0.32, Saturation = -0.4, TintColor = C3(190,220,190)},
+		rays = {Intensity = 0, Spread = 1}, atmo = {Density = 0.52, Offset = 0, Color = C3(70,85,70), Decay = C3(20,30,20), Glare = 0, Haze = 3},
+		dof = {FarIntensity = 0.5, FocusDistance = 30, InFocusRadius = 20}}},
+	{"✨ 黃金時刻", {
+		L = {ClockTime = 17, Brightness = 3, ExposureCompensation = 0.15},
+		bloom = {Intensity = 0.62, Size = 34, Threshold = 1.05}, cc = {Contrast = 0.12, Saturation = 0.28, TintColor = C3(255,225,170)},
+		rays = {Intensity = 0.32, Spread = 1}, atmo = {Density = 0.3, Offset = 0.3, Color = C3(255,215,160), Decay = C3(200,130,60), Glare = 0.8, Haze = 2}}},
+	{"🎞 黑白電影", {
+		L = {ClockTime = 14, Brightness = 2, ExposureCompensation = 0},
+		bloom = {Intensity = 0.4, Size = 24, Threshold = 1.05}, cc = {Contrast = 0.4, Saturation = -1, TintColor = C3(255,255,255)},
+		rays = {Intensity = 0.1, Spread = 0.7}, atmo = {Density = 0.25, Offset = 0.1, Color = C3(200,200,200), Decay = C3(100,100,100), Glare = 0, Haze = 1}}},
+	{"❄️ 冬日冷藍", {
+		L = {ClockTime = 11, Brightness = 3, ExposureCompensation = 0.1},
+		bloom = {Intensity = 0.55, Size = 30, Threshold = 1.05}, cc = {Contrast = 0.1, Saturation = -0.1, TintColor = C3(215,230,255)},
+		rays = {Intensity = 0.15, Spread = 0.8}, atmo = {Density = 0.38, Offset = 0.1, Color = C3(215,230,250), Decay = C3(150,170,200), Glare = 0, Haze = 2.5}}},
+	{"🏜 沙漠烈日", {
+		L = {ClockTime = 13, Brightness = 3.5, ExposureCompensation = 0.18},
+		bloom = {Intensity = 0.55, Size = 34, Threshold = 1.05}, cc = {Contrast = 0.18, Saturation = 0.2, TintColor = C3(255,235,200)},
+		rays = {Intensity = 0.28, Spread = 1}, atmo = {Density = 0.25, Offset = 0.4, Color = C3(250,225,190), Decay = C3(220,170,110), Glare = 1.5, Haze = 2}}},
+}
+
+-- ============================== 天空預設 ==============================
+local skies = {
+	{"🎐 新海誠・晴天（動漫夏日）", {
+		L = {ClockTime = 14.2, Brightness = 2.8, ExposureCompensation = 0.05},
+		atmo = {Density = 0.28, Offset = 0.12, Color = C3(120,180,255), Decay = C3(190,215,245), Glare = 0.3, Haze = 0.4},
+		cc = {Contrast = 0.12, Saturation = 0.22, TintColor = C3(248,252,255), Brightness = 0},
+		bloom = {Intensity = 0.18, Size = 18, Threshold = 1.65}, rays = {Intensity = 0.06, Spread = 0.5},
+		clouds = {Cover = 0.62, Density = 0.75, Color = C3(255,255,255)},
+		sky = {StarCount = 0, SunAngularSize = 18, MoonAngularSize = 11, CelestialBodiesShown = true}}},
+	{"🌤 新海誠・黃昏（柔和）", {
+		L = {ClockTime = 17.8, Brightness = 2.4, ExposureCompensation = 0.08},
+		atmo = {Density = 0.3, Offset = 0.22, Color = C3(150,175,230), Decay = C3(255,185,150), Glare = 0.55, Haze = 0.9},
+		cc = {Contrast = 0.12, Saturation = 0.25, TintColor = C3(255,238,225), Brightness = 0},
+		bloom = {Intensity = 0.28, Size = 24, Threshold = 1.45}, rays = {Intensity = 0.12, Spread = 0.7},
+		clouds = {Cover = 0.6, Density = 0.7, Color = C3(255,225,210)},
+		sky = {StarCount = 0, SunAngularSize = 20, MoonAngularSize = 11, CelestialBodiesShown = true}}},
+	{"☀️ 真實晴空", {
+		L = {ClockTime = 13.5, Brightness = 3, ExposureCompensation = 0},
+		atmo = {Density = 0.26, Offset = 0.25, Color = C3(180,205,235), Decay = C3(235,215,190), Glare = 0.15, Haze = 0.7},
+		cc = {Contrast = 0.08, Saturation = 0.15, TintColor = C3(255,252,245), Brightness = 0},
+		bloom = {Intensity = 0.3, Size = 22, Threshold = 1.3}, rays = {Intensity = 0.12, Spread = 0.7},
+		clouds = {Cover = 0.45, Density = 0.6, Color = C3(255,255,255)},
+		sky = {StarCount = 0, SunAngularSize = 21, MoonAngularSize = 11, CelestialBodiesShown = true}}},
+	{"☁️ 陰天", {
+		L = {ClockTime = 12, Brightness = 1.8, ExposureCompensation = -0.08},
+		atmo = {Density = 0.42, Offset = 0, Color = C3(170,175,185), Decay = C3(120,125,135), Glare = 0, Haze = 2.3},
+		cc = {Contrast = -0.05, Saturation = -0.32, TintColor = C3(225,230,240), Brightness = 0},
+		bloom = {Intensity = 0.18, Size = 20, Threshold = 1.25}, rays = {Intensity = 0, Spread = 1},
+		clouds = {Cover = 1, Density = 1, Color = C3(150,155,165)},
+		sky = {StarCount = 0, CelestialBodiesShown = false}}},
+	{"🌇 魔幻黃昏", {
+		L = {ClockTime = 18.1, Brightness = 2.6, ExposureCompensation = 0.08},
+		atmo = {Density = 0.32, Offset = 0.3, Color = C3(255,170,130), Decay = C3(200,90,70), Glare = 0.8, Haze = 1.9},
+		cc = {Contrast = 0.15, Saturation = 0.32, TintColor = C3(255,215,185), Brightness = 0},
+		bloom = {Intensity = 0.55, Size = 32, Threshold = 1.05}, rays = {Intensity = 0.28, Spread = 1},
+		clouds = {Cover = 0.6, Density = 0.8, Color = C3(255,170,120)},
+		sky = {StarCount = 0, SunAngularSize = 24, MoonAngularSize = 12, CelestialBodiesShown = true}}},
+	{"🌌 銀河星空", {
+		L = {ClockTime = 0, Brightness = 1.2, ExposureCompensation = 0.25},
+		atmo = {Density = 0.14, Offset = 0, Color = C3(30,40,80), Decay = C3(10,15,40), Glare = 0, Haze = 0},
+		cc = {Contrast = 0.18, Saturation = 0.18, TintColor = C3(200,215,255), Brightness = 0},
+		bloom = {Intensity = 0.7, Size = 36, Threshold = 0.9}, rays = {Intensity = 0, Spread = 1},
+		clouds = {Cover = 0.1, Density = 0.4, Color = C3(60,70,100)},
+		sky = {StarCount = 9000, MoonAngularSize = 26, CelestialBodiesShown = true}}},
+	{"🌫 晨霧", {
+		L = {ClockTime = 6.3, Brightness = 2, ExposureCompensation = 0.1},
+		atmo = {Density = 0.55, Offset = 0.1, Color = C3(215,220,225), Decay = C3(200,190,180), Glare = 0, Haze = 3.8},
+		cc = {Contrast = -0.05, Saturation = -0.1, TintColor = C3(245,245,250), Brightness = 0},
+		bloom = {Intensity = 0.45, Size = 32, Threshold = 1.05}, rays = {Intensity = 0.2, Spread = 1},
+		clouds = {Cover = 0.4, Density = 0.5, Color = C3(235,235,240)},
+		sky = {StarCount = 0, CelestialBodiesShown = true}}},
+	{"⛈ 暴風雲", {
+		L = {ClockTime = 15, Brightness = 1.2, ExposureCompensation = -0.1},
+		atmo = {Density = 0.5, Offset = 0, Color = C3(80,85,95), Decay = C3(50,55,65), Glare = 0, Haze = 3.3},
+		cc = {Contrast = 0.2, Saturation = -0.38, TintColor = C3(200,210,225), Brightness = 0},
+		bloom = {Intensity = 0.28, Size = 24, Threshold = 1.15}, rays = {Intensity = 0, Spread = 1},
+		clouds = {Cover = 1, Density = 1, Color = C3(70,75,85)},
+		sky = {StarCount = 0, CelestialBodiesShown = false}}},
+	{"🌈 雨後晴", {
+		L = {ClockTime = 16, Brightness = 3, ExposureCompensation = 0.08},
+		atmo = {Density = 0.28, Offset = 0.2, Color = C3(170,205,240), Decay = C3(240,220,190), Glare = 0.45, Haze = 0.9},
+		cc = {Contrast = 0.1, Saturation = 0.32, TintColor = C3(255,250,240), Brightness = 0},
+		bloom = {Intensity = 0.4, Size = 28, Threshold = 1.15}, rays = {Intensity = 0.2, Spread = 0.9},
+		clouds = {Cover = 0.5, Density = 0.7, Color = C3(255,255,255)},
+		sky = {StarCount = 0, SunAngularSize = 22, MoonAngularSize = 11, CelestialBodiesShown = true}}},
+}
+local lastSky = skies[1][2]
+local function applySky(p)
+	lastSky = p
+	ensureSky()
+	for _, f in ipairs(FACES) do sky[f] = "" end
+	if p.sky then applyTo(sky, p.sky) end
+	applyLook(p)
+end
+
+-- ============================== 天氣系統 ==============================
+local W = {on = false, rainBase = 0, snowBase = 0, thunder = false, intensity = 1, wind = 0, indoorCheck = true, squash = -1.5, auto = false, nextAuto = 0, chosen = nil}
+local wpart = make("Part", {Name = "WeatherEmitter", Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false, CastShadow = false, Transparency = 1, Size = Vector3.new(90, 1, 90)}, fx)
+local rain = make("ParticleEmitter", {
+	Name = "Rain", Enabled = true, Rate = 0, Texture = "rbxasset://textures/particles/smoke_main.dds",
+	Lifetime = NumberRange.new(1.0, 1.2), Speed = NumberRange.new(110, 130),
+	EmissionDirection = Enum.NormalId.Bottom, SpreadAngle = Vector2.new(2, 2),
+	Size = NumberSequence.new(0.12), Transparency = NumberSequence.new(0.5),
+	Color = ColorSequence.new(C3(200,215,235)), LightEmission = 0.2, LightInfluence = 0.6,
+	Orientation = Enum.ParticleOrientation.VelocityParallel, Squash = NumberSequence.new(W.squash),
+}, wpart)
+local snow = make("ParticleEmitter", {
+	Name = "Snow", Enabled = true, Rate = 0, Texture = "rbxasset://textures/particles/smoke_main.dds",
+	Lifetime = NumberRange.new(7, 9), Speed = NumberRange.new(6, 10),
+	EmissionDirection = Enum.NormalId.Bottom, SpreadAngle = Vector2.new(25, 25),
+	Size = NumberSequence.new(0.35), Transparency = NumberSequence.new(0.1),
+	Color = ColorSequence.new(Color3.new(1, 1, 1)), LightEmission = 0.4, LightInfluence = 0.5,
+	RotSpeed = NumberRange.new(-60, 60), Drag = 0.5,
+}, wpart)
+local function setRates(indoor)
+	local on = W.on and not indoor
+	rain.Rate = on and (W.rainBase * W.intensity) or 0
+	snow.Rate = on and (W.snowBase * W.intensity) or 0
+end
+
+local function flash()
+	cc.Enabled = true
+	cc.Brightness = 0.35
+	TweenService:Create(cc, TweenInfo.new(0.5), {Brightness = 0}):Play()
+end
+local function bolt()
+	local cam = workspace.CurrentCamera
+	if not cam then return end
+	local ang, dist = math.random() * math.pi * 2, math.random(120, 320)
+	local c = cam.CFrame.Position
+	local g = Vector3.new(c.X + math.cos(ang) * dist, c.Y, c.Z + math.sin(ang) * dist)
+	local hit = workspace:Raycast(g + Vector3.new(0, 200, 0), Vector3.new(0, -600, 0), rp)
+	if hit then g = hit.Position end
+	local top = g + Vector3.new(0, 380, 0)
+	local pts, segs = {top}, 14
+	for i = 1, segs - 1 do
+		local p = top:Lerp(g, i / segs)
+		pts[#pts + 1] = p + Vector3.new(math.random(-22, 22), 0, math.random(-22, 22))
+	end
+	pts[#pts + 1] = g
+	local fol = make("Folder", {Name = "Bolt"}, fx)
+	for i = 1, #pts - 1 do
+		local a, b = pts[i], pts[i + 1]
+		make("Part", {Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false, CastShadow = false,
+			Material = Enum.Material.Neon, Color = C3(215,225,255),
+			Size = Vector3.new(1.4, 1.4, (b - a).Magnitude), CFrame = CFrame.lookAt((a + b) / 2, b)}, fol)
+	end
+	task.delay(0.2, function() fol:Destroy() end)
+	flash()
+end
+local nextBolt, wAcc = 0, 0
+
+local weathers = {
+	{"☀️ 晴天", {rain = 0, snow = 0, look = {
+		L = {Brightness = 3, ExposureCompensation = 0},
+		atmo = {Density = 0.28, Haze = 0.8, Color = C3(180,205,235)},
+		cc = {Saturation = 0.15, Contrast = 0.08, TintColor = C3(255,252,245)},
+		clouds = {Cover = 0.35, Density = 0.6, Color = C3(255,255,255)}}}},
+	{"🌦 小雨", {rain = 350, look = {
+		L = {Brightness = 1.8, ExposureCompensation = 0},
+		atmo = {Density = 0.4, Haze = 2.5, Color = C3(150,158,170), Decay = C3(100,108,120)},
+		cc = {Saturation = -0.2, Contrast = 0.05, TintColor = C3(225,232,242)},
+		clouds = {Cover = 0.85, Density = 0.85, Color = C3(140,145,155)}}}},
+	{"🌧 大雨", {rain = 1000, look = {
+		L = {Brightness = 1.2, ExposureCompensation = -0.1},
+		atmo = {Density = 0.5, Haze = 3.5, Color = C3(110,118,130), Decay = C3(70,78,90)},
+		cc = {Saturation = -0.35, Contrast = 0.1, TintColor = C3(210,220,235)},
+		clouds = {Cover = 1, Density = 1, Color = C3(90,95,105)}}}},
+	{"⛈ 雷雨", {rain = 1100, thunder = true, look = {
+		L = {Brightness = 1, ExposureCompensation = -0.15},
+		atmo = {Density = 0.55, Haze = 4, Color = C3(85,90,100), Decay = C3(50,55,65)},
+		cc = {Saturation = -0.4, Contrast = 0.2, TintColor = C3(200,210,228)},
+		clouds = {Cover = 1, Density = 1, Color = C3(60,65,75)}}}},
+	{"❄️ 下雪", {snow = 450, look = {
+		L = {Brightness = 2.4, ExposureCompensation = 0.1},
+		atmo = {Density = 0.45, Haze = 3, Color = C3(225,232,242), Decay = C3(200,210,225)},
+		cc = {Saturation = -0.15, Contrast = 0.05, TintColor = C3(235,242,255)},
+		clouds = {Cover = 0.9, Density = 0.8, Color = C3(225,230,240)}}}},
+	{"🌫 濃霧", {look = {
+		L = {Brightness = 2, ExposureCompensation = 0},
+		atmo = {Density = 0.7, Haze = 4.8, Color = C3(210,215,220), Decay = C3(190,190,190)},
+		cc = {Saturation = -0.2, Contrast = -0.05, TintColor = C3(240,242,245)},
+		clouds = {Cover = 0.5, Density = 0.5, Color = C3(220,222,228)}}}},
+}
+local function applyWeather(w)
+	W.on, W.chosen = true, w
+	W.rainBase, W.snowBase, W.thunder = w.rain or 0, w.snow or 0, w.thunder or false
+	nextBolt = os.clock() + 3
+	if w.look then applyLook(w.look) end
+	setRates(false)
+	refreshAll()
+end
+
+bind(RunService.Heartbeat, function(dt)
+	if not alive then return end
+	local cam = workspace.CurrentCamera
+	local active = W.on and (W.rainBase > 0 or W.snowBase > 0)
+	if cam and active then wpart.CFrame = CFrame.new(cam.CFrame.Position + Vector3.new(0, 45, 0)) end
+	wAcc = wAcc + dt
+	if wAcc > 0.3 then
+		wAcc = 0
+		local indoor = false
+		if W.indoorCheck and cam and active then
+			indoor = workspace:Raycast(cam.CFrame.Position, Vector3.new(0, 70, 0), rp) ~= nil
+		end
+		setRates(indoor)
+		rain.Acceleration = Vector3.new(W.wind, 0, W.wind * 0.4)
+		snow.Acceleration = Vector3.new(W.wind * 0.5, 0, W.wind * 0.2)
+	end
+	if W.on and W.thunder and os.clock() > nextBolt then
+		nextBolt = os.clock() + math.random(4, 11)
+		pcall(bolt)
+	end
+	if W.on and W.auto and os.clock() > W.nextAuto then
+		W.nextAuto = os.clock() + 45
+		applyWeather(weathers[math.random(1, #weathers)][2])
+	end
+end)
+
+-- ============================== 進階光影：真實光源 / 陰影 ==============================
+local LT = {shadows = false, boost = false, bMul = 1.5, rMul = 1.3, neon = false, fire = false, flicker = true, cap = 30, hooked = false}
+local PL = {on = false, range = 28, bright = 1.6, colorIdx = 1}
+local plColors = {{"🔥 暖黃", C3(255,200,120)}, {"❄️ 冷白", C3(210,230,255)}, {"💜 紫色", C3(190,120,255)}, {"🟢 綠色", C3(120,255,150)}, {"🔴 紅色", C3(255,90,90)}}
+local FL = {on = false, range = 60, angle = 55, bright = 3}
+local ours = {}
+local lightData = setmetatable({}, {__mode = "k"})
+local origTech = getH(Lighting, "Technology")
+local plLight
+local flPart = make("Part", {Name = "Flashlight", Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false, CastShadow = false, Transparency = 1, Size = Vector3.new(0.2, 0.2, 0.2)}, fx)
+local flLight = make("SpotLight", {Name = "LV5_FlashLight", Enabled = false, Face = Enum.NormalId.Front, Range = 60, Angle = 55, Brightness = 3, Shadows = true, Color = C3(255,245,225)}, flPart)
+
+do
+	local function isLight(d) return d:IsA("PointLight") or d:IsA("SpotLight") or d:IsA("SurfaceLight") end
+	local function track(l)
+		if lightData[l] or l.Name:sub(1, 4) == "LV5_" then return end
+		pcall(function() lightData[l] = {B = l.Brightness, R = l.Range, S = l.Shadows} end)
+	end
+	local function applyLight(l)
+		local d = lightData[l]
+		if not d or not l.Parent then return end
+		pcall(function()
+			if LT.shadows then l.Shadows = true else l.Shadows = d.S end
+			if LT.boost then
+				l.Brightness = d.B * LT.bMul
+				l.Range = math.min(d.R * LT.rMul, 60)
+			else
+				l.Brightness = d.B
+				l.Range = d.R
+			end
+		end)
+	end
+	function LT.applyAll()
+		for l in pairs(lightData) do applyLight(l) end
+		for _, o in ipairs(ours) do pcall(function() o.light.Shadows = LT.shadows end) end
+		pcall(function() flLight.Shadows = true end)
+		if plLight then pcall(function() plLight.Shadows = LT.shadows end) end
+	end
+	function LT.ensureHooks()
+		if LT.hooked then return end
+		LT.hooked = true
+		bind(workspace.DescendantAdded, function(d)
+			if isLight(d) then task.defer(function() track(d) applyLight(d) end) end
+		end)
+		task.spawn(function()
+			local n = 0
+			for _, d in ipairs(workspace:GetDescendants()) do
+				if isLight(d) then track(d) applyLight(d) end
+				n = n + 1
+				if n % 500 == 0 then task.wait() end
+			end
+		end)
+	end
+	function LT.setShadows(v) LT.shadows = v if v then LT.ensureHooks() end LT.applyAll() end
+	function LT.setBoost(v) LT.boost = v if v then LT.ensureHooks() end LT.applyAll() end
+
+	function LT.setTech(v)
+		if not v and origTech == nil then return end
+		setH(Lighting, "Technology", v and Enum.Technology.Future or origTech)
+		if v then
+			if getH(Lighting, "Technology") == Enum.Technology.Future then toast("已啟用 Future 光照")
+			else toast("此執行器/裝置不支援 Future 光照") end
+		end
+	end
+	function LT.techOn() return getH(Lighting, "Technology") == Enum.Technology.Future end
+
+	function LT.clear(kind)
+		for i = #ours, 1, -1 do
+			local o = ours[i]
+			if o.kind == kind then
+				pcall(function() o.light:Destroy() end)
+				table.remove(ours, i)
+			end
+		end
+	end
+	function LT.scan(kind)
+		LT.clear(kind)
+		task.spawn(function()
+			local cam = workspace.CurrentCamera
+			local cpos = cam and cam.CFrame.Position or Vector3.new()
+			local list, n = {}, 0
+			for _, d in ipairs(workspace:GetDescendants()) do
+				n = n + 1
+				if n % 500 == 0 then task.wait() end
+				if not alive then return end
+				local part
+				if kind == "Neon" then
+					if d:IsA("BasePart") and d.Material == Enum.Material.Neon and d.Transparency < 0.9 then part = d end
+				elseif d:IsA("Fire") and d.Enabled then
+					part = d.Parent
+					if part and part:IsA("Attachment") then part = part.Parent end
+				end
+				if part and part:IsA("BasePart") and not isOurs(part) and not part:FindFirstChild("LV5_" .. kind) then
+					list[#list + 1] = {p = part, f = d, d = (part.Position - cpos).Magnitude}
+				end
+			end
+			table.sort(list, function(a, b) return a.d < b.d end)
+			local added = 0
+			for _, e in ipairs(list) do
+				if added >= LT.cap then break end
+				local p = e.p
+				if p.Parent then
+					if kind == "Neon" then
+						local s = math.max(p.Size.X, p.Size.Y, p.Size.Z)
+						local l = make("PointLight", {Name = "LV5_Neon", Color = p.Color, Range = math.clamp(s * 2.5 + 6, 8, 24), Brightness = 1.4, Shadows = LT.shadows}, p)
+						ours[#ours + 1] = {kind = "Neon", light = l, base = 1.4}
+					else
+						local l = make("PointLight", {Name = "LV5_Fire", Color = e.f.Color, Range = 16, Brightness = 2.2, Shadows = LT.shadows}, p)
+						ours[#ours + 1] = {kind = "Fire", light = l, base = 2.2}
+					end
+					added = added + 1
+				end
+			end
+			toast("已加入 " .. added .. (kind == "Neon" and " 個霓虹光源" or " 個火焰光源"))
+		end)
+	end
+	function LT.setNeon(v) LT.neon = v if v then LT.scan("Neon") else LT.clear("Neon") end end
+	function LT.setFire(v) LT.fire = v if v then LT.scan("Fire") else LT.clear("Fire") end end
+
+	function LT.updatePL()
+		if not PL.on then
+			if plLight then plLight:Destroy() plLight = nil end
+			return
+		end
+		local ch = LPlayer.Character
+		local root = ch and (ch:FindFirstChild("HumanoidRootPart") or ch:FindFirstChild("Head"))
+		if not root then return end
+		if not plLight or plLight.Parent ~= root then
+			if plLight then plLight:Destroy() end
+			plLight = make("PointLight", {Name = "LV5_PlayerLight"}, root)
+		end
+		plLight.Color = plColors[PL.colorIdx][2]
+		plLight.Range = PL.range
+		plLight.Brightness = PL.bright
+		plLight.Shadows = LT.shadows
+	end
+	bind(LPlayer.CharacterAdded, function() task.wait(1) if alive then LT.updatePL() end end)
+
+	function LT.updateFL()
+		flLight.Enabled = FL.on
+		flLight.Range, flLight.Angle, flLight.Brightness = FL.range, FL.angle, FL.bright
+	end
+
+	function LT.rtPreset()
+		LT.setTech(true)
+		LT.shadows, LT.boost, LT.bMul, LT.rMul = true, true, 1.3, 1.2
+		LT.ensureHooks() LT.applyAll()
+		setL("GlobalShadows", true) setL("ShadowSoftness", 0.3)
+		setL("EnvironmentSpecularScale", 1) setL("EnvironmentDiffuseScale", 1)
+		bloom.Enabled = true bloom.Intensity = math.max(bloom.Intensity, 0.3) bloom.Threshold = math.max(bloom.Threshold, 1.3)
+		cc.Enabled = true cc.Contrast = math.max(cc.Contrast, 0.1)
+		refreshAll()
+	end
+	function LT.reset()
+		LT.shadows, LT.boost = false, false
+		LT.applyAll()
+		LT.setNeon(false) LT.setFire(false)
+		PL.on = false LT.updatePL()
+		FL.on = false LT.updateFL()
+		if origTech ~= nil then setH(Lighting, "Technology", origTech) end
+	end
+end
+
+-- ============================== 環境粒子 ==============================
+local AMB = {on = false, mode = 1, density = 1, baseRate = 22}
+local apart = make("Part", {Name = "AmbientBox", Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false, CastShadow = false, Transparency = 1, Size = Vector3.new(70, 24, 70)}, fx)
+local amb = make("ParticleEmitter", {Name = "Ambient", Enabled = true, Rate = 0, Texture = "rbxasset://textures/particles/smoke_main.dds",
+	Shape = Enum.ParticleEmitterShape.Box, ShapeStyle = Enum.ParticleEmitterShapeStyle.Volume}, apart)
+local fade = NumberSequence.new({NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.15, 0.25), NumberSequenceKeypoint.new(0.85, 0.25), NumberSequenceKeypoint.new(1, 1)})
+local ambModes = {
+	{"🌸 櫻花", 22, {Lifetime = NumberRange.new(7, 10), Speed = NumberRange.new(1, 3), Size = NumberSequence.new(0.35), Color = ColorSequence.new(C3(255,190,210), C3(255,225,235)),
+		Acceleration = Vector3.new(2.5, -2.2, 1), LightEmission = 0.1, Transparency = fade, RotSpeed = NumberRange.new(-120, 120), SpreadAngle = Vector2.new(180, 180)}},
+	{"✨ 螢火蟲", 10, {Lifetime = NumberRange.new(5, 8), Speed = NumberRange.new(0.3, 1.5), Size = NumberSequence.new(0.28), Color = ColorSequence.new(C3(220,255,120), C3(255,240,150)),
+		Acceleration = Vector3.new(0, 0.2, 0), LightEmission = 1, Transparency = fade, RotSpeed = NumberRange.new(0, 0), SpreadAngle = Vector2.new(180, 180)}},
+	{"🌾 光塵", 14, {Lifetime = NumberRange.new(6, 9), Speed = NumberRange.new(0.2, 0.8), Size = NumberSequence.new(0.12), Color = ColorSequence.new(C3(255,250,235)),
+		Acceleration = Vector3.new(0.2, 0.1, 0), LightEmission = 0.6, Transparency = fade, RotSpeed = NumberRange.new(0, 0), SpreadAngle = Vector2.new(180, 180)}},
+	{"🍂 落葉", 14, {Lifetime = NumberRange.new(6, 9), Speed = NumberRange.new(1, 3), Size = NumberSequence.new(0.45), Color = ColorSequence.new(C3(230,130,40), C3(170,60,30)),
+		Acceleration = Vector3.new(3, -3, 1.5), LightEmission = 0, Transparency = fade, RotSpeed = NumberRange.new(-180, 180), SpreadAngle = Vector2.new(180, 180)}},
+}
+local function applyAmb()
+	local m = ambModes[AMB.mode]
+	applyTo(amb, m[3])
+	AMB.baseRate = m[2]
+	amb.Rate = AMB.on and (AMB.baseRate * AMB.density) or 0
+end
+
+-- ============================== 螢幕覆蓋 ==============================
+local vig = {on = false, s = 0.5, frames = {}}
+do
+	local function vf(size, pos, rot)
+		local f = make("Frame", {Size = size, Position = pos, BackgroundColor3 = Color3.new(0, 0, 0), BorderSizePixel = 0, Visible = false}, overlay)
+		local g = make("UIGradient", {Rotation = rot}, f)
+		vig.frames[#vig.frames + 1] = {f = f, g = g}
+	end
+	vf(UDim2.new(1, 0, 0.3, 0), UDim2.new(0, 0, 0, 0), 90)
+	vf(UDim2.new(1, 0, 0.3, 0), UDim2.new(0, 0, 0.7, 0), 270)
+	vf(UDim2.new(0.22, 0, 1, 0), UDim2.new(0, 0, 0, 0), 0)
+	vf(UDim2.new(0.22, 0, 1, 0), UDim2.new(0.78, 0, 0, 0), 180)
+end
+local function updVig()
+	for _, o in ipairs(vig.frames) do
+		o.f.Visible = vig.on
+		o.g.Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 1 - vig.s), NumberSequenceKeypoint.new(1, 1)})
+	end
+end
+local lb = {on = false, h = 0.1}
+local lbTop = make("Frame", {BackgroundColor3 = Color3.new(0, 0, 0), BorderSizePixel = 0, Visible = false, ZIndex = 2}, overlay)
+local lbBot = make("Frame", {BackgroundColor3 = Color3.new(0, 0, 0), BorderSizePixel = 0, Visible = false, ZIndex = 2}, overlay)
+local function updLB()
+	lbTop.Visible, lbBot.Visible = lb.on, lb.on
+	lbTop.Size, lbTop.Position = UDim2.new(1, 0, lb.h, 0), UDim2.new(0, 0, 0, 0)
+	lbBot.Size, lbBot.Position = UDim2.new(1, 0, lb.h, 0), UDim2.new(0, 0, 1 - lb.h, 0)
+end
+local redF = make("Frame", {Size = UDim2.fromScale(1, 1), BackgroundColor3 = C3(180, 0, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 3}, overlay)
+local function redFlash(dmg)
+	redF.BackgroundTransparency = math.clamp(0.9 - dmg / 200, 0.6, 0.88)
+	TweenService:Create(redF, TweenInfo.new(0.6), {BackgroundTransparency = 1}):Play()
+end
+local hud = make("TextLabel", {Name = "HUD", Visible = false, Size = UDim2.fromOffset(90, 26), Position = UDim2.new(0.5, -45, 0, 4), BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.4, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 14, Text = "FPS"}, overlay)
+corner(hud, 6)
+
+-- ============================== 受傷血液（優化版，減少零件數）==============================
+local B = {on = false, scope = 1, mult = 1, speed = 1, maxSplat = 30, life = 12, colorIdx = 1, shape = 4, drip = true, pool = true, flash = true}
+local scopeNames = {"只有自己", "所有玩家", "所有角色（含NPC）"}
+local shapeNames = {"⚪ 圓形", "🫧 不規則團", "💥 放射噴濺", "🎲 隨機混合"}
+local bloodColors = {{"🩸 紅色", C3(150,5,5)}, {"🟢 綠色（外星）", C3(60,200,60)}, {"🔵 藍色", C3(40,90,220)}, {"🖤 黑油", C3(15,15,15)}, {"🌈 彩漆", nil}}
+local drops, splats = {}, {}
+local GRAV = Vector3.new(0, -workspace.Gravity * 0.5, 0)   -- 稍慢的重力讓血滴更明顯
+
+local function pickColor()
+	local c = bloodColors[B.colorIdx][2]
+	if c then return c:Lerp(Color3.new(0, 0, 0), math.random() * 0.25) end
+	return Color3.fromHSV(math.random(), 0.8, 1)
+end
+local function orient(pos, n)
+	local up = math.abs(n.Y) < 0.95 and Vector3.yAxis or Vector3.xAxis
+	local vy = n:Cross(up).Unit
+	return CFrame.fromMatrix(pos, n, vy) * CFrame.Angles(math.random() * math.pi * 2, 0, 0)
+end
+local function disc(folder, cf, w, h, color, layer)
+	return make("Part", {Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false, CastShadow = false,
+		Material = Enum.Material.SmoothPlastic, Reflectance = 0.08, Color = color, Shape = Enum.PartType.Cylinder,
+		Size = Vector3.new(0.04, h, w), CFrame = cf * CFrame.new(layer * 0.004, 0, 0)}, folder)
+end
+-- 精簡版：每個血斑零件數比 V4 少約 35%，視覺保留
+local function buildSplat(folder, base, size, color, shape)
+	if shape == 4 then shape = math.random(1, 3) end
+	if shape == 1 then
+		disc(folder, base, size, size, color, 0)
+	elseif shape == 2 then
+		disc(folder, base, size, size * (0.65 + math.random() * 0.3), color, 0)
+		for i = 1, math.random(3, 5) do
+			local a, d = math.random() * math.pi * 2, size * (0.25 + math.random() * 0.35)
+			local s = size * (0.32 + math.random() * 0.35)
+			local cf = base * CFrame.new(0, math.cos(a) * d, math.sin(a) * d) * CFrame.Angles(math.random() * 6.28, 0, 0)
+			disc(folder, cf, s, s * (0.5 + math.random() * 0.7), color, i)
+		end
+		for _ = 1, math.random(1, 3) do
+			local a, d = math.random() * math.pi * 2, size * (0.7 + math.random() * 0.6)
+			local s = size * (0.07 + math.random() * 0.1)
+			disc(folder, base * CFrame.new(0, math.cos(a) * d, math.sin(a) * d), s, s, color, 0)
+		end
+	else
+		disc(folder, base, size * 0.55, size * 0.55, color, 0)
+		local arms = math.random(6, 9)
+		for i = 1, arms do
+			local a = (i / arms) * math.pi * 2 + math.random() * 0.4
+			local len = size * (0.8 + math.random() * 1.4)
+			local wid = size * (0.07 + math.random() * 0.1)
+			disc(folder, base * CFrame.Angles(a, 0, 0) * CFrame.new(0, 0, len * 0.5), len, wid, color, i % 3)
+			if i % 2 == 0 then
+				local s = wid * 1.4
+				disc(folder, base * CFrame.Angles(a, 0, 0) * CFrame.new(0, 0, len + size * 0.12), s, s, color, 0)
+			end
+		end
+	end
+end
+local function register(folder)
+	splats[#splats + 1] = folder
+	while #splats > B.maxSplat do
+		local old = table.remove(splats, 1)
+		if old then old:Destroy() end
+	end
+	task.delay(B.life, function()
+		if not folder.Parent then return end
+		for _, p in ipairs(folder:GetChildren()) do
+			if p:IsA("BasePart") then TweenService:Create(p, TweenInfo.new(2), {Transparency = 1}):Play() end
+		end
+		task.delay(2.1, function()
+			for i, f in ipairs(splats) do if f == folder then table.remove(splats, i) break end end
+			if folder.Parent then folder:Destroy() end
+		end)
+	end)
+end
+local function addDrip(folder, pos, n, size, color)
+	local up = Vector3.yAxis
+	local vy = up - n * up:Dot(n)
+	if vy.Magnitude < 0.01 then return end
+	local cf = CFrame.fromMatrix(pos + n * 0.035, n, vy.Unit)
+	local w = math.clamp(size * 0.18, 0.08, 0.3)
+	local len = math.clamp(size * (1.5 + math.random() * 2.5), 0.5, 4.5)
+	local p = make("Part", {Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false, CastShadow = false,
+		Material = Enum.Material.SmoothPlastic, Reflectance = 0.08, Color = color, Size = Vector3.new(0.03, 0.05, w), CFrame = cf}, folder)
+	TweenService:Create(p, TweenInfo.new(1.5 + math.random(), Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+		{Size = Vector3.new(0.03, len, w), CFrame = cf * CFrame.new(0, -len / 2, 0)}):Play()
+end
+local function addSplat(pos, n, size, color, allowDrip)
+	local folder = make("Folder", {Name = "Splat"}, bloodFolder)
+	buildSplat(folder, orient(pos + n * 0.03, n), size, color, B.shape)
+	if allowDrip and B.drip and math.abs(n.Y) < 0.5 and math.random() < 0.5 then addDrip(folder, pos, n, size, color) end
+	register(folder)
+end
+local function pool(pos, n, color)
+	local folder = make("Folder", {Name = "Splat"}, bloodFolder)
+	buildSplat(folder, orient(pos + n * 0.03, n), 3.2, color, 2)
+	for _, p in ipairs(folder:GetChildren()) do
+		p.Transparency = 1
+		TweenService:Create(p, TweenInfo.new(1.2), {Transparency = 0}):Play()
+	end
+	register(folder)
+end
+local function spawnDrop(pos, vel, size, color)
+	local p = make("Part", {Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false, CastShadow = false,
+		Shape = Enum.PartType.Ball, Material = Enum.Material.SmoothPlastic, Color = color,
+		Size = Vector3.new(size, size, size), Position = pos}, bloodFolder)
+	drops[#drops + 1] = {part = p, pos = pos, vel = vel, size = size, color = color, t = 0}
+end
+
+bind(RunService.Heartbeat, function(dt)
+	if not alive then return end
+	for i = #drops, 1, -1 do
+		local d = drops[i]
+		d.t = d.t + dt
+		d.vel = d.vel + GRAV * dt
+		local step = d.vel * dt
+		local hit = workspace:Raycast(d.pos, step, rp)
+		if hit then
+			local m = hit.Instance:FindFirstAncestorWhichIsA("Model")
+			if not (m and m:FindFirstChildOfClass("Humanoid")) then
+				addSplat(hit.Position, hit.Normal, math.clamp(d.size * math.random(20, 50) / 10, 0.3, 2.4), d.color, true)
+			end
+			d.part:Destroy()
+			table.remove(drops, i)
+		elseif d.t > 4 then
+			d.part:Destroy()
+			table.remove(drops, i)
+		else
+			d.pos = d.pos + step
+			d.part.Position = d.pos
+		end
+	end
+end)
+
+-- 血滴滿了時先清掉最老的（避免看不到噴血）
+local DROP_CAP = 240
+local function bloodBurst(char, dmg, died)
+	local root = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso") or char.PrimaryPart)
+	if not root then return end
+	if #drops >= DROP_CAP then
+		for _ = 1, 40 do
+			local d = table.remove(drops, 1)
+			if d and d.part then d.part:Destroy() end
+		end
+	end
+	addIgnore(char)
+	local n = math.clamp(math.floor(dmg * 0.5 * B.mult) + 3, 3, 55)
+	if died then n = math.clamp(n + 20, 20, 75) end
+	local base = root.Position + Vector3.new(0, 0.5, 0)
+	local spd = math.clamp(10 + dmg * 0.32, 10, 34) * B.speed
+	for _ = 1, n do
+		local ang, up = math.random() * math.pi * 2, math.random() * 0.9 + 0.1
+		local dir = Vector3.new(math.cos(ang) * (1 - up * 0.4), up, math.sin(ang) * (1 - up * 0.4)).Unit
+		spawnDrop(base + dir * 0.6, dir * spd * (0.35 + math.random() * 0.65), math.random(15, 45) / 100, pickColor())
+	end
+	if died and B.pool then
+		local r = workspace:Raycast(root.Position, Vector3.new(0, -10, 0), rp)
+		if r then pool(r.Position, r.Normal, pickColor()) end
+	end
+end
+
+local lastHP = setmetatable({}, {__mode = "k"})
+local hooked = setmetatable({}, {__mode = "k"})
+local function scopeOk(hum)
+	local char = hum.Parent
+	if not char then return false end
+	if char == LPlayer.Character then return true end
+	if B.scope == 1 then return false end
+	if Players:GetPlayerFromCharacter(char) then return true end
+	return B.scope == 3
+end
+local function hook(hum)
+	if hooked[hum] then return end
+	hooked[hum] = true
+	lastHP[hum] = hum.Health
+	addIgnore(hum.Parent)
+	hum.HealthChanged:Connect(function(h)
+		local prev = lastHP[hum] or h
+		lastHP[hum] = h
+		if not alive or not B.on then return end
+		local dmg = prev - h
+		if dmg >= 1 and scopeOk(hum) then
+			pcall(bloodBurst, hum.Parent, dmg, h <= 0)
+			if B.flash and hum.Parent == LPlayer.Character then redFlash(dmg) end
+		end
+	end)
+end
+local hooksReady = false
+local function ensureHooks()
+	if hooksReady then return end
+	hooksReady = true
+	bind(workspace.DescendantAdded, function(d) if d:IsA("Humanoid") then hook(d) end end)
+	task.spawn(function()
+		local n = 0
+		for _, d in ipairs(workspace:GetDescendants()) do
+			if d:IsA("Humanoid") then hook(d) end
+			n = n + 1
+			if n % 1000 == 0 then task.wait() end
+		end
+	end)
+end
+local function clearBlood()
+	for _, c in ipairs(bloodFolder:GetChildren()) do c:Destroy() end
+	drops, splats = {}, {}
+end
+
+-- ============================== 效能優化 ==============================
+local function weak() return setmetatable({}, {__mode = "k"}) end
+local fpsB = {mat = weak(), shadow = weak(), fx = weak(), post = weak()}
+local fpsOn = {mat = false, shadow = false, fx = false, post = false, water = false, quality = false}
+local FPS = {}
+local function eachDesc(root, fn)
+	local n = 0
+	for _, d in ipairs(root:GetDescendants()) do
+		pcall(fn, d)
+		n = n + 1
+		if n % 300 == 0 then task.wait() end
+	end
+end
+function FPS.mat(v)
+	fpsOn.mat = v
+	if v then
+		task.spawn(function()
+			eachDesc(workspace, function(d)
+				if not fpsOn.mat then return end
+				if d:IsA("BasePart") and not d:IsA("Terrain") and not isOurs(d) and not fpsB.mat[d] then
+					fpsB.mat[d] = {d.Material, d.Reflectance}
+					d.Material = Enum.Material.SmoothPlastic
+					d.Reflectance = 0
+					if d:IsA("MeshPart") then pcall(function() d.RenderFidelity = Enum.RenderFidelity.Performance end) end
+				end
+			end)
+		end)
+	else
+		for d, s in pairs(fpsB.mat) do pcall(function() d.Material = s[1] d.Reflectance = s[2] end) end
+		fpsB.mat = weak()
+	end
+end
+local fxConn
+local function killFx(d)
+	if isOurs(d) then return end
+	if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") or d:IsA("Fire") or d:IsA("Smoke") or d:IsA("Sparkles") then
+		if fpsB.fx[d] == nil then fpsB.fx[d] = d.Enabled end
+		d.Enabled = false
+	end
+end
+function FPS.fx(v)
+	fpsOn.fx = v
+	if v then
+		task.spawn(function() eachDesc(workspace, killFx) end)
+		if not fxConn then
+			fxConn = workspace.DescendantAdded:Connect(function(d) task.defer(function() pcall(killFx, d) end) end)
+			conns[#conns + 1] = fxConn
+		end
+	else
+		if fxConn then fxConn:Disconnect() fxConn = nil end
+		for d, en in pairs(fpsB.fx) do pcall(function() d.Enabled = en end) end
+		fpsB.fx = weak()
+	end
+end
+function FPS.shadow(v)
+	fpsOn.shadow = v
+	if v then
+		setL("GlobalShadows", false)
+		task.spawn(function()
+			eachDesc(workspace, function(d)
+				if fpsOn.shadow and d:IsA("BasePart") and not isOurs(d) and fpsB.shadow[d] == nil then
+					fpsB.shadow[d] = d.CastShadow
+					d.CastShadow = false
+				end
+			end)
+		end)
+	else
+		if orig.GlobalShadows ~= nil then setL("GlobalShadows", orig.GlobalShadows) end
+		for d, s in pairs(fpsB.shadow) do pcall(function() d.CastShadow = s end) end
+		fpsB.shadow = weak()
+	end
+end
+function FPS.post(v)
+	fpsOn.post = v
+	local function scan(root)
+		for _, d in ipairs(root:GetChildren()) do
+			if d:IsA("PostEffect") and d.Name:sub(1, 4) ~= "LV5_" then
+				if v then
+					if fpsB.post[d] == nil then fpsB.post[d] = d.Enabled end
+					d.Enabled = false
+				elseif fpsB.post[d] ~= nil then
+					d.Enabled = fpsB.post[d]
+				end
+			end
+		end
+	end
+	scan(Lighting)
+	if workspace.CurrentCamera then scan(workspace.CurrentCamera) end
+	if not v then fpsB.post = weak() end
+end
+local waterB
+function FPS.water(v)
+	fpsOn.water = v
+	if v then
+		waterB = {}
+		for _, p in ipairs({"WaterWaveSize", "WaterWaveSpeed", "WaterReflectance", "Decoration"}) do waterB[p] = getH(Terrain, p) end
+		setH(Terrain, "WaterWaveSize", 0) setH(Terrain, "WaterWaveSpeed", 0)
+		setH(Terrain, "WaterReflectance", 0) setH(Terrain, "Decoration", false)
+	elseif waterB then
+		for p, val in pairs(waterB) do if val ~= nil then setH(Terrain, p, val) end end
+	end
+end
+local origQL
+pcall(function() origQL = settings().Rendering.QualityLevel end)
+function FPS.quality(v)
+	fpsOn.quality = v
+	pcall(function() settings().Rendering.QualityLevel = v and Enum.QualityLevel.Level01 or origQL end)
+end
+function FPS.extreme()
+	FPS.mat(true) FPS.fx(true) FPS.shadow(true) FPS.post(true) FPS.water(true) FPS.quality(true)
+	bloom.Enabled, dof.Enabled, rays.Enabled, blur.Enabled = false, false, false, false
+	refreshAll()
+end
+function FPS.undo()
+	FPS.mat(false) FPS.fx(false) FPS.shadow(false) FPS.post(false) FPS.water(false) FPS.quality(false)
+	refreshAll()
+end
+
+-- ============================== 音樂播放 ==============================
+local M = {token = 0, status = "尚未播放", label = nil}
+local music = make("Sound", {Name = "LV5_Music", Volume = 0.5, Looped = true, PlaybackSpeed = 1}, SoundService)
+local reverb = make("ReverbSoundEffect", {Name = "LV5_Reverb", Enabled = false, DecayTime = 3, Density = 1, Diffusion = 1, DryLevel = -3, WetLevel = 0}, music)
+local function setStatus(t) M.status = t if M.label then M.label.Text = t end end
+local function playId(id, name)
+	id = tostring(id or ""):match("%d+")
+	if not id then setStatus("請輸入數字 ID") return end
+	M.token = M.token + 1
+	local token = M.token
+	local nm = name or ("ID " .. id)
+	music:Stop()
+	music.SoundId = "rbxassetid://" .. id
+	music:Play()
+	setStatus("載入中… " .. nm)
+	refreshAll()
+	task.spawn(function()
+		local t = 0
+		while alive and M.token == token and t < 10 do
+			if music.IsLoaded and music.TimeLength > 0 then
+				setStatus("▶ 播放中：" .. nm)
+				refreshAll()
+				return
+			end
+			t = t + 0.25
+			task.wait(0.25)
+		end
+		if alive and M.token == token then
+			music:Stop()
+			setStatus("❌ 載入失敗（ID 不存在、私人音訊或不允許使用）")
+			refreshAll()
+		end
+	end)
+end
+local function setMusic(v)
+	if v then
+		if music.SoundId == "" then setStatus("請先選歌或輸入 ID") return end
+		pcall(function() music:Resume() end)
+		if not music.Playing then music:Play() end
+	else
+		music:Pause()
+	end
+end
+local songs = {
+	{7547342615, "Lost Sky - Dreams"},
+	{3073775476, "Lost Sky - Vision"},
+	{948704371, "Electro-Light - Symbolism"},
+	{292315830, "Alan Walker - Fade"},
+	{259816079, "DEAF KEV - Invincible"},
+	{696691506, "Prismo - Weakness"},
+	{1283379898, "JJD - Future"},
+	{2291227488, "Robin Hustin - Light It Up"},
+}
+
+-- ============================== 其他特效：描邊 / FOV ==============================
+local OUT = {on = false}
+local function outline(ch)
+	if not OUT.on or not ch or ch:FindFirstChild("LV5_Outline") then return end
+	make("Highlight", {Name = "LV5_Outline", FillTransparency = 1, OutlineColor = C3(10, 10, 20), OutlineTransparency = 0.15, DepthMode = Enum.HighlightDepthMode.Occluded}, ch)
+end
+local function setOutline(v)
+	OUT.on = v
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p.Character then
+			if v then outline(p.Character)
+			else local h = p.Character:FindFirstChild("LV5_Outline") if h then h:Destroy() end end
+		end
+	end
+end
+local function hookPlayer(p) bind(p.CharacterAdded, function(ch) task.wait(0.5) outline(ch) end) end
+for _, p in ipairs(Players:GetPlayers()) do hookPlayer(p) end
+bind(Players.PlayerAdded, hookPlayer)
+local FOV = {on = false, v = 90, orig = nil}
+
+-- ============================== 還原 ==============================
+local function resetLook()
+	for k in pairs(want) do want[k] = nil end
+	for k, v in pairs(orig) do pcall(function() Lighting[k] = v end) end
+	for _, o in pairs(E) do o.Enabled = false end
+	cc.Brightness = 0
+	if atmo and atmo.Parent then
+		if ownAtmo then atmo:Destroy() atmo = nil
+		elseif origAtmo then for k, v in pairs(origAtmo) do pcall(function() atmo[k] = v end) end end
+	end
+	if clouds and clouds.Parent then
+		if ownClouds then clouds:Destroy() clouds = nil
+		elseif origClouds then for k, v in pairs(origClouds) do pcall(function() clouds[k] = v end) end end
+	end
+	restoreSky()
+	W.on, W.rainBase, W.snowBase, W.thunder, W.auto = false, 0, 0, false, false
+	rain.Rate, snow.Rate = 0, 0
+	F.lock, F.cycle, F.full, F.nofog, F.rainbow, F.realtime = false, false, false, false, false, false
+	refreshAll()
+end
+local function resetEverything()
+	resetLook()
+	LT.reset()
+	AMB.on = false applyAmb()
+	vig.on, lb.on = false, false updVig() updLB()
+	if FOV.on and FOV.orig and workspace.CurrentCamera then workspace.CurrentCamera.FieldOfView = FOV.orig end
+	FOV.on = false
+	setOutline(false)
+	refreshAll()
+end
+
+-- ============================== 主迴圈 ==============================
+local rtAcc, flickAcc = 0, 0
+bind(RunService.Heartbeat, function(dt)
+	if not alive then return end
+	if F.cycle then
+		local t = (Lighting.ClockTime + dt * F.speed) % 24
+		Lighting.ClockTime = t
+		want.ClockTime = t
+	end
+	if F.realtime then
+		rtAcc = rtAcc + dt
+		if rtAcc > 1 then
+			rtAcc = 0
+			local t = os.date("*t")
+			local h = t.hour + t.min / 60
+			Lighting.ClockTime = h
+			want.ClockTime = h
+		end
+	end
+	if F.rainbow then
+		hue = (hue + dt * 0.1) % 1
+		cc.Enabled = true
+		cc.TintColor = Color3.fromHSV(hue, 0.3, 1)
+	end
+	if F.lock then
+		for k, v in pairs(want) do
+			if Lighting[k] ~= v then pcall(function() Lighting[k] = v end) end
+		end
+	end
+	if F.full then
+		Lighting.Ambient = C3(190, 190, 190)
+		Lighting.OutdoorAmbient = C3(190, 190, 190)
+		Lighting.GlobalShadows = false
+	end
+	if F.nofog then
+		Lighting.FogEnd = 1e9
+		if atmo and atmo.Parent then pcall(function() atmo.Density = 0 end) end
+	end
+	flickAcc = flickAcc + dt
+	if flickAcc > 0.08 then
+		flickAcc = 0
+		if LT.flicker then
+			for _, o in ipairs(ours) do
+				if o.kind == "Fire" and o.light.Parent then o.light.Brightness = o.base * (0.7 + math.random() * 0.6) end
+			end
+		end
+	end
+end)
+local hAcc, hFrames = 0, 0
+bind(RunService.RenderStepped, function(dt)
+	if not alive then return end
+	local cam = workspace.CurrentCamera
+	if cam then
+		if FL.on then flPart.CFrame = cam.CFrame * CFrame.new(0.6, -0.4, -0.5) end
+		if AMB.on then apart.CFrame = CFrame.new(cam.CFrame.Position + Vector3.new(0, 4, 0)) end
+		if FOV.on then cam.FieldOfView = FOV.v end
+	end
+	if hud.Visible then
+		hAcc, hFrames = hAcc + dt, hFrames + 1
+		if hAcc >= 0.5 then hud.Text = "FPS " .. math.floor(hFrames / hAcc + 0.5) hAcc, hFrames = 0, 0 end
+	end
+end)
+
+-- ============================== GUI ==============================
+local C = {bg = C3(22,22,28), row = C3(40,40,52), acc = C3(255,170,60), on = C3(60,180,100), off = C3(75,75,90)}
+
+-- 防誤觸：只有真正點擊（移動 < 14px 且按壓 < 1.2s）才觸發
+local function safeTap(btn, cb)
+	local startPos, startTime = nil, 0
+	btn.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+			startPos = i.Position
+			startTime = os.clock()
+			i.Changed:Connect(function()
+				if i.UserInputState == Enum.UserInputState.End and startPos then
+					local moved = (i.Position - startPos).Magnitude
+					local dt = os.clock() - startTime
+					startPos = nil
+					if moved < 14 and dt < 1.2 then
+						pcall(cb)
+					end
+				end
+			end)
+		end
+	end)
+end
+
+local function drag(handle, target, onTap)
+	local dragging, moved, start, startPos = false, false, nil, nil
+	handle.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragging, moved, start, startPos = true, false, i.Position, target.Position
+			i.Changed:Connect(function()
+				if i.UserInputState == Enum.UserInputState.End then
+					dragging = false
+					if not moved and onTap then onTap() end
+				end
+			end)
+		end
+	end)
+	bind(UIS.InputChanged, function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+			local d = i.Position - start
+			if d.Magnitude > 6 then moved = true end
+			if moved then
+				target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end
+	end)
+end
+
+local cam0 = workspace.CurrentCamera
+local vp = cam0 and cam0.ViewportSize or Vector2.new(800, 600)
+local UI_W = math.clamp(vp.X * 0.9, 300, 400)
+local H = math.clamp(vp.Y - 80, 320, 560)
+local TITLE = "🌤 光影 V5（拖曳標題移動）"
+local main = make("Frame", {Size = UDim2.fromOffset(UI_W, H), Position = UDim2.new(0.5, -UI_W/2, 0.5, -H/2), BackgroundColor3 = C.bg, Visible = false}, gui)
+corner(main, 12)
+local title = make("TextLabel", {Size = UDim2.new(1, 0, 0, 36), BackgroundTransparency = 1, Text = TITLE, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 15}, main)
+drag(title, main)
+toastFn = function(msg)
+	title.Text = msg
+	task.delay(2.5, function() if title.Parent then title.Text = TITLE end end)
+end
+
+local fab = make("TextButton", {Size = UDim2.fromOffset(56, 56), Position = UDim2.new(0, 12, 0.4, 0), BackgroundColor3 = C.acc, Text = "🌤", TextSize = 28, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, AutoButtonColor = false, ZIndex = 10}, gui)
+make("UICorner", {CornerRadius = UDim.new(1, 0)}, fab)
+make("UIStroke", {Color = Color3.new(1, 1, 1), Thickness = 2, Transparency = 0.4}, fab)
+drag(fab, fab, function() main.Visible = not main.Visible end)
+
+-- 分頁列（可左右滑動）
+local tabBar = make("ScrollingFrame", {Size = UDim2.new(1, -16, 0, 34), Position = UDim2.fromOffset(8, 38), BackgroundTransparency = 1, BorderSizePixel = 0,
+	ScrollBarThickness = 0, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.X, ScrollingDirection = Enum.ScrollingDirection.X}, main)
+make("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4)}, tabBar)
+local pages, tabBtns = {}, {}
+local function addTab(name, frame)
+	local b = make("TextButton", {Size = UDim2.fromOffset(66, 34), BackgroundColor3 = C.off, Text = name, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamMedium, TextSize = 14}, tabBar)
+	corner(b, 6)
+	pages[name], tabBtns[name] = frame, b
+	safeTap(b, function()
+		for n, p in pairs(pages) do
+			p.Visible = (n == name)
+			tabBtns[n].BackgroundColor3 = (n == name) and C.acc or C.off
+		end
+	end)
+end
+local function scrollFrame(parent, size, pos, visible)
+	local sf = make("ScrollingFrame", {Size = size, Position = pos, BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 5,
+		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = visible}, parent)
+	make("UIListLayout", {Padding = UDim.new(0, 6)}, sf)
+	return sf
+end
+local function newPage(name)
+	local sf = scrollFrame(main, UDim2.new(1, -16, 1, -116), UDim2.fromOffset(8, 76), false)
+	addTab(name, sf)
+	return sf
+end
+local function newSub(name, subs)
+	local box = make("Frame", {Size = UDim2.new(1, -16, 1, -116), Position = UDim2.fromOffset(8, 76), BackgroundTransparency = 1, Visible = false}, main)
+	local bar = make("Frame", {Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1}, box)
+	make("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4)}, bar)
+	local list, sbtns = {}, {}
+	for i, sn in ipairs(subs) do
+		list[i] = scrollFrame(box, UDim2.new(1, 0, 1, -34), UDim2.fromOffset(0, 34), i == 1)
+		local b = make("TextButton", {Size = UDim2.new(1 / #subs, -3, 1, 0), BackgroundColor3 = (i == 1) and C.acc or C.off, Text = sn, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 14}, bar)
+		corner(b, 6)
+		sbtns[i] = b
+		safeTap(b, function()
+			for j, f in ipairs(list) do
+				f.Visible = (j == i)
+				sbtns[j].BackgroundColor3 = (j == i) and C.acc or C.off
+			end
+		end)
+	end
+	addTab(name, box)
+	return list[1], list[2]
+end
+
+-- 小元件（字號加大，適合手機）
+local function noteH(note) if not note then return 0 end return math.ceil((utf8.len(note) or #note) / 18) * 15 end
+local function noteColor(note) return note:sub(1, 3) == "⚠" and C3(255, 170, 90) or C3(175, 175, 190) end
+local function section(page, text)
+	make("TextLabel", {Size = UDim2.new(1, -6, 0, 24), BackgroundTransparency = 1, Text = "— " .. text .. " —", TextColor3 = C.acc, Font = Enum.Font.GothamBold, TextSize = 14}, page)
+end
+local function info(page, text)
+	make("TextLabel", {Size = UDim2.new(1, -6, 0, math.max(noteH(text), 18) + 4), BackgroundTransparency = 1, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top, Text = text, TextColor3 = noteColor(text), Font = Enum.Font.Gotham, TextSize = 12}, page)
+end
+local function btn(page, text, cb)
+	local b = make("TextButton", {Size = UDim2.new(1, -6, 0, 40), BackgroundColor3 = C.row, Text = text, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamMedium, TextSize = 15}, page)
+	corner(b)
+	safeTap(b, cb)
+	return b
+end
+local function rowBtn(page, note)
+	local nh = noteH(note)
+	local b = make("TextButton", {Size = UDim2.new(1, -6, 0, 38 + nh), BackgroundColor3 = C.row, Text = "", AutoButtonColor = false}, page)
+	corner(b)
+	local l = make("TextLabel", {Position = UDim2.fromOffset(10, 6), Size = UDim2.new(1, -20, 0, 24), BackgroundTransparency = 1, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamMedium, TextSize = 15}, b)
+	if note then
+		make("TextLabel", {Position = UDim2.fromOffset(10, 32), Size = UDim2.new(1, -20, 0, nh), BackgroundTransparency = 1, TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, Text = note, TextColor3 = noteColor(note), Font = Enum.Font.Gotham, TextSize = 12}, b)
+	end
+	return b, l
+end
+local function toggle(page, name, note, get, setf)
+	local b, l = rowBtn(page, note)
+	local function refresh()
+		local on = get() and true or false
+		l.Text = name .. (on and "：開" or "：關")
+		b.BackgroundColor3 = on and C.on or C.row
+	end
+	safeTap(b, function() setf(not get()) refresh() end)
+	refreshers[#refreshers + 1] = refresh
+	refresh()
+end
+local function cycle(page, labelFn, note, onClick)
+	local b, l = rowBtn(page, note)
+	local function refresh() l.Text = labelFn() end
+	safeTap(b, function() onClick() refresh() end)
+	refreshers[#refreshers + 1] = refresh
+	refresh()
+end
+local function slider(page, name, min, max, get, setf, dec, note)
+	dec = dec or 2
+	local nh = noteH(note)
+	local row = make("Frame", {Size = UDim2.new(1, -6, 0, 48 + nh), BackgroundColor3 = C.row}, page)
+	corner(row)
+	local lbl = make("TextLabel", {Size = UDim2.new(1, -16, 0, 24), Position = UDim2.fromOffset(8, 4), BackgroundTransparency = 1, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.Gotham, TextSize = 14}, row)
+	local bar = make("Frame", {Size = UDim2.new(1, -20, 0, 12), Position = UDim2.fromOffset(10, 32), BackgroundColor3 = C3(70, 70, 85)}, row)
+	corner(bar, 6)
+	local fill = make("Frame", {Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = C.acc}, bar)
+	corner(fill, 6)
+	if note then
+		make("TextLabel", {Position = UDim2.fromOffset(10, 46), Size = UDim2.new(1, -20, 0, nh), BackgroundTransparency = 1, TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, Text = note, TextColor3 = noteColor(note), Font = Enum.Font.Gotham, TextSize = 12}, row)
+	end
+	local hit = make("TextButton", {Size = UDim2.new(1, -12, 0, 30), Position = UDim2.fromOffset(6, 24), BackgroundTransparency = 1, Text = ""}, row)
+	local function refresh()
+		local v = get()
+		if typeof(v) ~= "number" then v = min end
+		fill.Size = UDim2.new(math.clamp((v - min) / (max - min), 0, 1), 0, 1, 0)
+		lbl.Text = name .. "：" .. string.format("%." .. dec .. "f", v)
+	end
+	local dragging = false
+	local function upd(x)
+		local a = math.clamp((x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
+		setf(min + (max - min) * a)
+		refresh()
+	end
+	hit.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			page.ScrollingEnabled = false
+			upd(i.Position.X)
+			i.Changed:Connect(function()
+				if i.UserInputState == Enum.UserInputState.End then dragging = false page.ScrollingEnabled = true end
+			end)
+		end
+	end)
+	bind(UIS.InputChanged, function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then upd(i.Position.X) end
+	end)
+	refreshers[#refreshers + 1] = refresh
+	refresh()
+end
+
+-- 分頁：光影 / 天空 / 天氣 為主要功能（前三）
+local pBasic, pAdv = newSub("光影", {"基礎光影", "進階光影(RTX)"})
+local pSky = newPage("天空")
+local pWea = newPage("天氣")
+local pBld = newPage("受傷")
+local pMus = newPage("音樂")
+local pFx = newPage("特效")
+local pFps = newPage("效能")
+
+-- ---------- 光影 > 基礎 ----------
+do
+	local p = pBasic
+	info(p, "選一個風格會一次設好所有效果，之後可用下面的開關與滑桿微調。")
+	section(p, "光影風格")
+	for _, s in ipairs(styles) do btn(p, s[1], function() applyLook(s[2], true) end) end
+	btn(p, "♻️ 還原光影", resetLook)
+	section(p, "特效開關")
+	toggle(p, "泛光 Bloom", "讓亮的地方發光；太強會過曝發白", function() return bloom.Enabled end, function(v) bloom.Enabled = v end)
+	toggle(p, "色彩校正", "調整對比、飽和度和整體色調", function() return cc.Enabled end, function(v) cc.Enabled = v end)
+	toggle(p, "太陽光線", "太陽方向的光束", function() return rays.Enabled end, function(v) rays.Enabled = v end)
+	toggle(p, "景深", "⚠ 手機較吃效能", function() return dof.Enabled end, function(v) dof.Enabled = v end)
+	toggle(p, "畫面模糊", nil, function() return blur.Enabled end, function(v) blur.Enabled = v end)
+	toggle(p, "大氣霧", "決定天空和遠景的顏色與霧氣", function() return atmo ~= nil and atmo.Parent ~= nil and atmo.Density > 0 end, function(v) getAtmo().Density = v and 0.35 or 0 end)
+	section(p, "環境開關")
+	toggle(p, "全亮（無暗角）", "會失去暗處氣氛，與天空/天氣風格衝突", function() return F.full end, function(v)
+		F.full = v
+		if not v then
+			if orig.Ambient then setL("Ambient", orig.Ambient) setL("OutdoorAmbient", orig.OutdoorAmbient) end
+			if orig.GlobalShadows ~= nil then setL("GlobalShadows", orig.GlobalShadows) end
+		end
+	end)
+	toggle(p, "去霧", nil, function() return F.nofog end, function(v)
+		F.nofog = v
+		if not v then
+			if orig.FogEnd then setL("FogEnd", orig.FogEnd) end
+			if atmo and origAtmo then atmo.Density = origAtmo.Density end
+		end
+	end)
+	toggle(p, "陰影", "關掉可提升 FPS", function() return Lighting.GlobalShadows end, function(v) setL("GlobalShadows", v) end)
+	toggle(p, "強化反射", nil, function() return Lighting.EnvironmentSpecularScale > 0.5 end, function(v)
+		setL("EnvironmentSpecularScale", v and 1 or 0) setL("EnvironmentDiffuseScale", v and 1 or 0)
+	end)
+	section(p, "動態開關")
+	toggle(p, "日夜循環", "時間自動流動，速度見下方滑桿", function() return F.cycle end, function(v) F.cycle = v if v then F.realtime = false end end)
+	toggle(p, "同步現實時間", "遊戲時間跟你的手機/電腦時間一致", function() return F.realtime end, function(v) F.realtime = v if v then F.cycle = false end end)
+	toggle(p, "彩虹色調", nil, function() return F.rainbow end, function(v) F.rainbow = v end)
+	toggle(p, "鎖定光影", "遊戲一直改光影、效果被洗掉時才開；每幀檢查，輕微耗效能", function() return F.lock end, function(v)
+		F.lock = v
+		if v then for _, k in ipairs(LP) do pcall(function() want[k] = Lighting[k] end) end end
+	end)
+	section(p, "基本光線")
+	slider(p, "亮度", 0, 10, function() return Lighting.Brightness end, function(v) setL("Brightness", v) end)
+	slider(p, "時間", 0, 24, function() return Lighting.ClockTime end, function(v) setL("ClockTime", v) end, 1)
+	slider(p, "曝光", -3, 3, function() return Lighting.ExposureCompensation end, function(v) setL("ExposureCompensation", v) end)
+	slider(p, "環境反射", 0, 1, function() return Lighting.EnvironmentSpecularScale end, function(v) setL("EnvironmentSpecularScale", v) end)
+	slider(p, "環境漫射", 0, 1, function() return Lighting.EnvironmentDiffuseScale end, function(v) setL("EnvironmentDiffuseScale", v) end)
+	slider(p, "日夜流速", 0, 2, function() return F.speed end, function(v) F.speed = v end)
+	section(p, "泛光")
+	slider(p, "泛光強度", 0, 3, function() return bloom.Intensity end, function(v) bloom.Enabled = true bloom.Intensity = v end)
+	slider(p, "泛光範圍", 0, 56, function() return bloom.Size end, function(v) bloom.Enabled = true bloom.Size = v end, 0)
+	slider(p, "泛光門檻", 0, 4, function() return bloom.Threshold end, function(v) bloom.Enabled = true bloom.Threshold = v end, 2, "門檻越高，只有更亮的地方才會發光（畫面過曝就拉高）")
+	section(p, "色彩")
+	slider(p, "對比", -1, 1, function() return cc.Contrast end, function(v) cc.Enabled = true cc.Contrast = v end)
+	slider(p, "飽和度", -1, 2, function() return cc.Saturation end, function(v) cc.Enabled = true cc.Saturation = v end)
+	slider(p, "色彩亮度", -0.5, 0.5, function() return cc.Brightness end, function(v) cc.Enabled = true cc.Brightness = v end)
+	section(p, "太陽光線")
+	slider(p, "光線強度", 0, 1, function() return rays.Intensity end, function(v) rays.Enabled = true rays.Intensity = v end)
+	slider(p, "光線擴散", 0, 1, function() return rays.Spread end, function(v) rays.Enabled = true rays.Spread = v end)
+	section(p, "大氣霧")
+	slider(p, "霧濃度", 0, 1, function() return atmo and atmo.Density or 0 end, function(v) getAtmo().Density = v end)
+	slider(p, "霧高度", 0, 1, function() return atmo and atmo.Offset or 0 end, function(v) getAtmo().Offset = v end)
+	slider(p, "霧氣", 0, 10, function() return atmo and atmo.Haze or 0 end, function(v) getAtmo().Haze = v end)
+	slider(p, "眩光", 0, 10, function() return atmo and atmo.Glare or 0 end, function(v) getAtmo().Glare = v end)
+	slider(p, "霧距離", 100, 5000, function() return Lighting.FogEnd end, function(v) setL("FogEnd", v) end, 0)
+	section(p, "景深與模糊")
+	slider(p, "景深遠模糊", 0, 1, function() return dof.FarIntensity end, function(v) dof.Enabled = true dof.FarIntensity = v end)
+	slider(p, "對焦距離", 0, 200, function() return dof.FocusDistance end, function(v) dof.Enabled = true dof.FocusDistance = v end, 0)
+	slider(p, "對焦範圍", 0, 100, function() return dof.InFocusRadius end, function(v) dof.Enabled = true dof.InFocusRadius = v end, 0)
+	slider(p, "畫面模糊", 0, 56, function() return blur.Size end, function(v) blur.Enabled = true blur.Size = v end, 0)
+	section(p, "時間快捷")
+	for _, t in ipairs({{"🌅 早晨 6:30", 6.5}, {"☀️ 正午 12:00", 12}, {"🌇 黃昏 18:00", 18}, {"🌙 午夜 0:00", 0}}) do
+		btn(p, t[1], function() setL("ClockTime", t[2]) refreshAll() end)
+	end
+	section(p, "畫面色調")
+	for _, t in ipairs({{"⚪ 原色", C3(255,255,255)}, {"🟠 暖橙", C3(255,220,180)}, {"🔵 冷藍", C3(190,215,255)}, {"🟢 森林綠", C3(200,255,210)},
+		{"🟣 粉紫", C3(240,200,255)}, {"🟡 復古黃", C3(255,240,180)}, {"🔷 青色", C3(180,250,255)}}) do
+		btn(p, t[1], function() F.rainbow = false cc.Enabled = true cc.TintColor = t[2] refreshAll() end)
+	end
+	section(p, "環境光顏色")
+	for _, t in ipairs({{"預設", nil}, {"🔥 暖光", C3(120,80,50)}, {"❄️ 冷光", C3(50,80,120)}, {"💜 紫光", C3(90,40,130)}, {"💚 綠光", C3(40,110,60)}}) do
+		btn(p, t[1], function()
+			F.full = false
+			setL("Ambient", t[2] or orig.Ambient)
+			setL("OutdoorAmbient", t[2] or orig.OutdoorAmbient)
+			refreshAll()
+		end)
+	end
+end
+
+-- ---------- 光影 > 進階 RTX ----------
+do
+	local p = pAdv
+	info(p, "Roblox 沒有真正的光線追蹤。這頁用「Future 光照 + 光源陰影」做最接近的效果：遊戲裡的燈、火把、霓虹會真的發光，並在牆面和地面投射影子。")
+	btn(p, "🎆 一鍵光追風格", LT.rtPreset)
+	info(p, "⚠⚠ 一鍵會同時開 Future、光源陰影和光源增強，是最吃效能的組合。")
+	section(p, "光照引擎")
+	toggle(p, "Future 光照（最高品質）", "⚠⚠ 最吃效能。需要執行器支援 sethiddenproperty；手機可能不支援，沒反應就是被擋住了", LT.techOn, LT.setTech)
+	toggle(p, "光源投射陰影", "⚠⚠ 讓遊戲裡所有的燈、火把、聚光燈產生影子（需搭配 Future 光照才看得到）。燈越多越卡", function() return LT.shadows end, LT.setShadows)
+	toggle(p, "光源增強", "放大遊戲裡所有燈的亮度和範圍，暗處更有氣氛", function() return LT.boost end, LT.setBoost)
+	slider(p, "亮度倍率", 0.5, 4, function() return LT.bMul end, function(v) LT.bMul = v LT.applyAll() end, 2, "需先開「光源增強」")
+	slider(p, "範圍倍率", 0.5, 3, function() return LT.rMul end, function(v) LT.rMul = v LT.applyAll() end, 2, "燈的最大範圍上限是 60")
+	section(p, "自動補光（替沒有光的東西加燈）")
+	toggle(p, "霓虹發光", "⚠ 替附近的霓虹(Neon)零件加真正的燈，會發光也會有影子", function() return LT.neon end, LT.setNeon)
+	toggle(p, "火焰/火把補光", "⚠ 遊戲裡的火通常不會照亮周圍，這會替每團火加上橘色光源", function() return LT.fire end, LT.setFire)
+	toggle(p, "火光閃爍", "讓火焰補光忽明忽暗", function() return LT.flicker end, function(v) LT.flicker = v end)
+	slider(p, "補光數量上限（每種）", 5, 120, function() return LT.cap end, function(v) LT.cap = math.floor(v) end, 0, "⚠ 超過 60 手機會卡；只會替離你最近的物件加燈，調整後按下方重新掃描")
+	btn(p, "🔄 重新掃描附近光源", function()
+		if LT.neon then LT.scan("Neon") end
+		if LT.fire then LT.scan("Fire") end
+		if not LT.neon and not LT.fire then toast("請先開霓虹或火焰補光") end
+	end)
+	section(p, "個人光源")
+	toggle(p, "身上帶燈", "在你的角色身上加一盞燈，走到哪亮到哪（開光源陰影會有影子）", function() return PL.on end, function(v) PL.on = v LT.updatePL() end)
+	cycle(p, function() return "燈光顏色：" .. plColors[PL.colorIdx][1] end, nil, function() PL.colorIdx = PL.colorIdx % #plColors + 1 LT.updatePL() end)
+	slider(p, "身上燈範圍", 8, 60, function() return PL.range end, function(v) PL.range = v LT.updatePL() end, 0)
+	slider(p, "身上燈亮度", 0.5, 5, function() return PL.bright end, function(v) PL.bright = v LT.updatePL() end, 1)
+	toggle(p, "手電筒（跟著視角）", "從畫面往你看的方向打一道聚光，會有影子", function() return FL.on end, function(v) FL.on = v LT.updateFL() end)
+	slider(p, "手電筒範圍", 20, 120, function() return FL.range end, function(v) FL.range = math.min(v, 60) LT.updateFL() end, 0, "燈的範圍上限是 60")
+	slider(p, "手電筒角度", 15, 120, function() return FL.angle end, function(v) FL.angle = v LT.updateFL() end, 0)
+	slider(p, "手電筒亮度", 1, 8, function() return FL.bright end, function(v) FL.bright = v LT.updateFL() end, 1)
+	section(p, "陰影與反射")
+	slider(p, "陰影柔和度", 0, 1, function() local ok, v = pcall(function() return Lighting.ShadowSoftness end) return ok and v or 0 end, function(v) setL("ShadowSoftness", v) end, 2, "需開 Future 光照才看得出差別")
+	slider(p, "反射強度", 0, 1, function() return Lighting.EnvironmentSpecularScale end, function(v) setL("EnvironmentSpecularScale", v) end)
+	slider(p, "環境漫射", 0, 1, function() return Lighting.EnvironmentDiffuseScale end, function(v) setL("EnvironmentDiffuseScale", v) end)
+	btn(p, "♻️ 還原進階光影", LT.reset)
+end
+
+-- ---------- 天空 ----------
+do
+	local p = pSky
+	toggle(p, "腳本天空", "開 = 使用下面選的天空；關 = 回到遊戲原本的天空", skyActive, function(v)
+		if v then applySky(lastSky) else restoreSky() end
+	end)
+	section(p, "天空風格")
+	for _, s in ipairs(skies) do btn(p, s[1], function() applySky(s[2]) end) end
+	section(p, "雲與日月")
+	toggle(p, "雲", "雲長在地形（Terrain）上，部分遊戲看不到", function() return clouds ~= nil and clouds.Parent ~= nil and clouds.Enabled end, function(v) local c = getClouds() c.Enabled = v end)
+	slider(p, "雲量", 0, 1, function() return clouds and clouds.Cover or 0 end, function(v) local c = getClouds() c.Enabled = true c.Cover = v end)
+	slider(p, "雲濃度", 0, 1, function() return clouds and clouds.Density or 0 end, function(v) local c = getClouds() c.Enabled = true c.Density = v end)
+	toggle(p, "星星", "拉星星數量會自動啟用腳本天空", function() return sky ~= nil and sky.StarCount > 0 end, function(v) ensureSky().StarCount = v and 3000 or 0 end)
+	slider(p, "星星數量", 0, 20000, function() return sky and sky.StarCount or 0 end, function(v) ensureSky().StarCount = math.floor(v) end, 0)
+	toggle(p, "顯示太陽/月亮", nil, function() return sky ~= nil and sky.CelestialBodiesShown end, function(v) ensureSky().CelestialBodiesShown = v end)
+	slider(p, "太陽大小", 0, 60, function() return sky and sky.SunAngularSize or 21 end, function(v) ensureSky().SunAngularSize = v end, 0)
+	slider(p, "月亮大小", 0, 60, function() return sky and sky.MoonAngularSize or 11 end, function(v) ensureSky().MoonAngularSize = v end, 0)
+	section(p, "自訂天空盒")
+	local tb = make("TextBox", {Size = UDim2.new(1, -6, 0, 38), BackgroundColor3 = C.row, PlaceholderText = "1個ID=六面同圖；6個=後,下,前,左,右,上", PlaceholderColor3 = C3(150,150,165),
+		Text = "", ClearTextOnFocus = false, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.Gotham, TextSize = 13}, p)
+	corner(tb)
+	btn(p, "套用自訂天空盒", function()
+		local ids = {}
+		for n in tb.Text:gmatch("%d+") do ids[#ids + 1] = n end
+		if #ids ~= 1 and #ids ~= 6 then toast("請填 1 個或 6 個 ID") return end
+		ensureSky()
+		for i, f in ipairs(FACES) do sky[f] = "rbxassetid://" .. ids[#ids == 1 and 1 or i] end
+		toast("已套用（必須是圖片ID才有效）")
+	end)
+	info(p, "天空是靠大氣和雲產生，沒用貼圖，任何遊戲都能用。若天空全黑，貼上天空盒 ID 或把「腳本天空」關掉。若天空看起來模糊，請去「效能」頁確認沒有開啟「最低渲染品質」。")
+end
+
+-- ---------- 天氣 ----------
+do
+	local p = pWea
+	toggle(p, "天氣系統", "開 = 雨雪/閃電生效；關 = 全部停止", function() return W.on end, function(v)
+		W.on = v
+		if v and not W.chosen then applyWeather(weathers[2][2]) end
+		setRates(false)
+	end)
+	section(p, "天氣")
+	for _, w in ipairs(weathers) do btn(p, w[1], function() applyWeather(w[2]) end) end
+	toggle(p, "隨機天氣輪播", "每 45 秒自動換一種天氣", function() return W.auto end, function(v) W.auto = v W.nextAuto = os.clock() + 45 if v and not W.on then W.on = true end end)
+	section(p, "調整")
+	toggle(p, "閃電打雷", "⚠ 閃光時畫面會突然變亮，怕光請關", function() return W.thunder end, function(v) W.thunder = v nextBolt = os.clock() + 2 end)
+	toggle(p, "室內自動停雨雪", "每 0.3 秒偵測頭頂，耗效能極小", function() return W.indoorCheck end, function(v) W.indoorCheck = v end)
+	slider(p, "雨雪強度", 0.1, 2, function() return W.intensity end, function(v) W.intensity = v end, 2, "⚠ 大於 1.5 手機會卡（粒子數量變多）")
+	slider(p, "風力", 0, 60, function() return W.wind end, function(v) W.wind = v end, 0, "讓雨雪斜著飄")
+	slider(p, "雨滴形狀", -3, 3, function() return W.squash end, function(v) W.squash = v pcall(function() rain.Squash = NumberSequence.new(v) end) end, 1, "雨看起來是圓點就拉這條，調到變長條為止")
+end
+
+-- ---------- 受傷 ----------
+do
+	local p = pBld
+	toggle(p, "受傷噴血", "⚠ 首次開啟會掃描地圖找角色，大地圖會卡一下；只有你看得到", function() return B.on end, function(v) B.on = v if v then ensureHooks() end end)
+	cycle(p, function() return "範圍：" .. scopeNames[B.scope] end, "⚠ 含 NPC 時戰鬥場面容易卡", function() B.scope = B.scope % 3 + 1 end)
+	cycle(p, function() return "血跡形狀：" .. shapeNames[B.shape] end, "圓形最省效能；不規則和放射是由多個小塊拼成，⚠ 比較吃效能", function() B.shape = B.shape % #shapeNames + 1 end)
+	cycle(p, function() return "顏色：" .. bloodColors[B.colorIdx][1] end, "只是視覺顏色，可換成其他顏色", function() B.colorIdx = B.colorIdx % #bloodColors + 1 end)
+	toggle(p, "牆面血液流下", "噴到牆壁時，血會順著牆往下流", function() return B.drip end, function(v) B.drip = v end)
+	toggle(p, "死亡血灘", "角色倒下時腳下擴出一灘血", function() return B.pool end, function(v) B.pool = v end)
+	toggle(p, "自己受傷畫面紅閃", "你扣血時畫面會閃一下紅光", function() return B.flash end, function(v) B.flash = v end)
+	slider(p, "血量倍率", 0.2, 3, function() return B.mult end, function(v) B.mult = v end, 1, "⚠ 大於 2、連續戰鬥會卡")
+	slider(p, "噴射力道", 0.5, 2, function() return B.speed end, function(v) B.speed = v end, 1)
+	slider(p, "血跡上限", 10, 150, function() return B.maxSplat end, function(v) B.maxSplat = math.floor(v) end, 0, "⚠ 超過 60 手機會卡（每塊血跡由多個零件組成）")
+	slider(p, "血跡存在秒數", 3, 60, function() return B.life end, function(v) B.life = v end, 0)
+	section(p, "測試")
+	btn(p, "🧪 輕傷（扣 10）", function() local ch = LPlayer.Character if ch then pcall(bloodBurst, ch, 10, false) end end)
+	btn(p, "🧪 中傷（扣 40）", function() local ch = LPlayer.Character if ch then pcall(bloodBurst, ch, 40, false) end end)
+	btn(p, "🧪 重傷（扣 90）", function() local ch = LPlayer.Character if ch then pcall(bloodBurst, ch, 90, false) end end)
+	btn(p, "🧽 清除所有血跡", clearBlood)
+end
+
+-- ---------- 音樂 ----------
+do
+	local p = pMus
+	M.label = make("TextLabel", {Size = UDim2.new(1, -6, 0, 32), BackgroundTransparency = 1, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, Text = M.status, TextColor3 = C.acc, Font = Enum.Font.GothamMedium, TextSize = 13}, p)
+	toggle(p, "播放", "開 = 繼續播放；關 = 暫停", function() return music.Playing end, setMusic)
+	slider(p, "音量", 0, 3, function() return music.Volume end, function(v) music.Volume = v end, 2, "1 以上會比一般更大聲，小心耳朵")
+	toggle(p, "循環播放", nil, function() return music.Looped end, function(v) music.Looped = v end)
+	slider(p, "播放速度", 0.5, 2, function() return music.PlaybackSpeed end, function(v) music.PlaybackSpeed = v end, 2, "調慢會變低沉，調快會變尖")
+	toggle(p, "迴響效果", "像在大空間裡播放", function() return reverb.Enabled end, function(v) reverb.Enabled = v end)
+	btn(p, "⏮ 從頭播放", function() music.TimePosition = 0 if not music.Playing and music.SoundId ~= "" then music:Play() end end)
+	section(p, "輸入 Roblox 音樂 ID")
+	local tb = make("TextBox", {Size = UDim2.new(1, -6, 0, 38), BackgroundColor3 = C.row, PlaceholderText = "貼上音樂 ID（純數字）", PlaceholderColor3 = C3(150,150,165),
+		Text = "", ClearTextOnFocus = false, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.Gotham, TextSize = 14}, p)
+	corner(tb)
+	btn(p, "▶ 播放這個 ID", function() playId(tb.Text) end)
+	tb.FocusLost:Connect(function(enter) if enter then playId(tb.Text) end end)
+	section(p, "預設歌曲")
+	for _, s in ipairs(songs) do btn(p, "▶ " .. s[2], function() playId(s[1], s[2]) end) end
+	info(p, "Roblox 近年把大部分音訊改成私人，ID 可能隨時失效；失敗時上方會顯示提示，換一首或自己輸入 ID 即可。")
+end
+
+-- ---------- 特效 ----------
+do
+	local p = pFx
+	section(p, "環境粒子")
+	toggle(p, "環境粒子", "在你周圍飄櫻花、螢火蟲、光塵或落葉（只有你看得到）", function() return AMB.on end, function(v) AMB.on = v applyAmb() end)
+	cycle(p, function() return "種類：" .. ambModes[AMB.mode][1] end, nil, function() AMB.mode = AMB.mode % #ambModes + 1 applyAmb() end)
+	slider(p, "粒子密度", 0.2, 3, function() return AMB.density end, function(v) AMB.density = v applyAmb() end, 1, "⚠ 大於 2 手機會卡")
+	section(p, "電影感")
+	toggle(p, "電影黑邊", "上下加黑邊，像看電影", function() return lb.on end, function(v) lb.on = v updLB() end)
+	slider(p, "黑邊高度", 0.03, 0.2, function() return lb.h end, function(v) lb.h = v updLB() end)
+	toggle(p, "暗角", "畫面四周變暗，視線更集中", function() return vig.on end, function(v) vig.on = v updVig() end)
+	slider(p, "暗角強度", 0.1, 1, function() return vig.s end, function(v) vig.s = v updVig() end)
+	section(p, "其他")
+	toggle(p, "角色描邊", "替所有角色加上深色輪廓線，動漫風格；Roblox 同時最多顯示 31 個", function() return OUT.on end, setOutline)
+	toggle(p, "自訂視野 FOV", "數字越大看得越廣；有些遊戲會鎖定視野", function() return FOV.on end, function(v)
+		local cam = workspace.CurrentCamera
+		if v and cam then FOV.orig = cam.FieldOfView FOV.v = FOV.v or 90
+		elseif FOV.orig and cam then cam.FieldOfView = FOV.orig end
+		FOV.on = v
+	end)
+	slider(p, "視野角度", 40, 120, function() return FOV.v end, function(v) FOV.v = v end, 0)
+end
+
+-- ---------- 效能 ----------
+do
+	local p = pFps
+	section(p, "FPS")
+	toggle(p, "顯示 FPS", nil, function() return hud.Visible end, function(v) hud.Visible = v end)
+	for _, n in ipairs({30, 60, 120, 0}) do
+		btn(p, n == 0 and "FPS 上限：無限制" or ("FPS 上限：" .. n), function()
+			if setfpscap then pcall(setfpscap, n) toast("已設定 FPS 上限") else toast("你的執行器沒有 setfpscap") end
+		end)
+	end
+	section(p, "優化")
+	btn(p, "⚡ 一鍵極限省電", FPS.extreme)
+	info(p, "一次開啟下方全部優化。畫面會變很樸素，但最流暢。")
+	toggle(p, "簡化材質", "掃描整張地圖，開關時會短暫停頓", function() return fpsOn.mat end, FPS.mat)
+	toggle(p, "關閉粒子特效", "遊戲的煙火、火焰、拖尾都會消失（不含本腳本的雨雪）", function() return fpsOn.fx end, FPS.fx)
+	toggle(p, "關閉物件陰影", "FPS 提升明顯，但畫面變平", function() return fpsOn.shadow end, FPS.shadow)
+	toggle(p, "關閉遊戲自帶後處理", "關掉遊戲原本的模糊、泛光、色彩校正", function() return fpsOn.post end, FPS.post)
+	toggle(p, "簡化水與草地", "水面不再有波浪和反射，草地消失", function() return fpsOn.water end, FPS.water)
+	toggle(p, "最低渲染品質", "⚠ 畫面會變很粗糙", function() return fpsOn.quality end, FPS.quality)
+	btn(p, "♻️ 還原所有效能設定", FPS.undo)
+end
+
+-- 底部：全部還原
+local rb = make("TextButton", {Size = UDim2.new(1, -16, 0, 36), Position = UDim2.new(0, 8, 1, -42), BackgroundColor3 = C3(170, 60, 60), Text = "♻️ 全部還原（光影/天氣/特效）", TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 15}, main)
+corner(rb)
+safeTap(rb, resetEverything)
+
+tabBtns["光影"].BackgroundColor3 = C.acc
+pages["光影"].Visible = true
+applyAmb()
+updVig()
+updLB()
+LT.updateFL()
+
+-- ============================== 清理（再次執行時自動呼叫）==============================
+env.LV4_CLEANUP = function()
+	alive = false
+	pcall(resetEverything)
+	pcall(FPS.undo)
+	pcall(function() music:Stop() end)
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	for _, o in ipairs(ours) do pcall(function() o.light:Destroy() end) end
+	if plLight then pcall(function() plLight:Destroy() end) end
+	for _, o in ipairs({bloom, cc, rays, dof, blur, fx, bloodFolder, gui, overlay, music}) do pcall(function() o:Destroy() end) end
+	if sky then pcall(function() sky:Destroy() end) end
+end
